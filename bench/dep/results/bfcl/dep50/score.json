@@ -1,0 +1,722 @@
+{
+ "per_category": {
+  "multi_turn_base": {
+   "correct": 17,
+   "total": 25
+  },
+  "multi_turn_miss_func": {
+   "correct": 8,
+   "total": 25
+  },
+  "multi_turn_miss_param": {
+   "correct": 7,
+   "total": 25
+  },
+  "multi_turn_long_context": {
+   "correct": 16,
+   "total": 25
+  }
+ },
+ "results": [
+  {
+   "id": "multi_turn_base_31",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_base_46",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 1
+  },
+  {
+   "id": "multi_turn_base_50",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 1
+  },
+  {
+   "id": "multi_turn_base_61",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_base_85",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_base_114",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_base_125",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_base_126",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_base_160",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_base_169",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_miss_func_30",
+   "valid": false,
+   "error_type": "multi_turn:force_terminated",
+   "error": "1 of 3 turns",
+   "turns": 1
+  },
+  {
+   "id": "multi_turn_miss_func_46",
+   "valid": false,
+   "error_type": "multi_turn:force_terminated",
+   "error": "1 of 2 turns",
+   "turns": 1
+  },
+  {
+   "id": "multi_turn_miss_func_50",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_miss_func_64",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_miss_func_67",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_func_75",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_func_83",
+   "valid": false,
+   "error_type": "multi_turn:empty_turn_model_response",
+   "error": "Model response list is empty for turn 1",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_miss_func_117",
+   "valid": false,
+   "error_type": "multi_turn:execution_response_mismatch",
+   "error": "Model response execution results so far does not contain all the ground truth response execution results for turn 6.",
+   "turns": 7
+  },
+  {
+   "id": "multi_turn_miss_func_122",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TradingBot does not match the state with ground truth instance.",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_miss_func_177",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_miss_param_43",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_param_44",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_miss_param_51",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_param_60",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_miss_param_93",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_miss_param_133",
+   "valid": false,
+   "error_type": "multi_turn:empty_turn_model_response",
+   "error": "Model response list is empty for turn 1",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_miss_param_147",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TwitterAPI does not match the state with ground truth instance.",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_miss_param_172",
+   "valid": false,
+   "error_type": "multi_turn:empty_turn_model_response",
+   "error": "Model response list is empty for turn 3",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_param_188",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TravelAPI does not match the state with ground truth instance.",
+   "turns": 7
+  },
+  {
+   "id": "multi_turn_miss_param_195",
+   "valid": false,
+   "error_type": "multi_turn:empty_turn_model_response",
+   "error": "Model response list is empty for turn 1",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_long_context_1",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_long_context_51",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_long_context_55",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_long_context_67",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_long_context_76",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_long_context_126",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_long_context_129",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TicketAPI does not match the state with ground truth instance.",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_long_context_173",
+   "valid": false,
+   "error_type": "multi_turn:execution_response_mismatch",
+   "error": "Model response execution results so far does not contain all the ground truth response execution results for turn 1.",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_long_context_183",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_long_context_193",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TicketAPI does not match the state with ground truth instance.",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_base_37",
+   "valid": false,
+   "error_type": "multi_turn:execution_response_mismatch",
+   "error": "Model response execution results so far does not contain all the ground truth response execution results for turn 2.",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_base_52",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_base_76",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_base_102",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_base_105",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_base_119",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_base_138",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_base_144",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_base_147",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_base_159",
+   "valid": false,
+   "error_type": "multi_turn:empty_turn_model_response",
+   "error": "Model response list is empty for turn 1",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_base_170",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_base_178",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TravelAPI does not match the state with ground truth instance.",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_base_181",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TicketAPI does not match the state with ground truth instance.",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_base_183",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TwitterAPI does not match the state with ground truth instance.",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_base_192",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_func_11",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TwitterAPI does not match the state with ground truth instance.",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_miss_func_12",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_miss_func_25",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_func_36",
+   "valid": false,
+   "error_type": "multi_turn:execution_response_mismatch",
+   "error": "Model response execution results so far does not contain all the ground truth response execution results for turn 2.",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_miss_func_56",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_miss_func_65",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_miss_func_68",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_miss_func_84",
+   "valid": false,
+   "error_type": "multi_turn:execution_response_mismatch",
+   "error": "Model response execution results so far does not contain all the ground truth response execution results for turn 1.",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_miss_func_135",
+   "valid": false,
+   "error_type": "multi_turn:execution_response_mismatch",
+   "error": "Model response execution results so far does not contain all the ground truth response execution results for turn 2.",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_func_141",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_miss_func_146",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_func_148",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TicketAPI does not match the state with ground truth instance.",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_miss_func_186",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TravelAPI does not match the state with ground truth instance.",
+   "turns": 7
+  },
+  {
+   "id": "multi_turn_miss_func_188",
+   "valid": false,
+   "error_type": "multi_turn:execution_response_mismatch",
+   "error": "Model response execution results so far does not contain all the ground truth response execution results for turn 5.",
+   "turns": 7
+  },
+  {
+   "id": "multi_turn_miss_func_196",
+   "valid": false,
+   "error_type": "multi_turn:execution_response_mismatch",
+   "error": "Model response execution results so far does not contain all the ground truth response execution results for turn 5.",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_miss_param_4",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TwitterAPI does not match the state with ground truth instance.",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_miss_param_19",
+   "valid": false,
+   "error_type": "multi_turn:empty_turn_model_response",
+   "error": "Model response list is empty for turn 3",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_miss_param_22",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_param_27",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TicketAPI does not match the state with ground truth instance.",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_miss_param_33",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for MessageAPI does not match the state with ground truth instance.",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_miss_param_53",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_param_96",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for VehicleControlAPI does not match the state with ground truth instance.",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_miss_param_102",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for TradingBot does not match the state with ground truth instance.",
+   "turns": 7
+  },
+  {
+   "id": "multi_turn_miss_param_104",
+   "valid": false,
+   "error_type": "multi_turn:execution_response_mismatch",
+   "error": "Model response execution results so far does not contain all the ground truth response execution results for turn 2.",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_miss_param_121",
+   "valid": false,
+   "error_type": "multi_turn:empty_turn_model_response",
+   "error": "Model response list is empty for turn 1",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_param_122",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_miss_param_143",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for MessageAPI does not match the state with ground truth instance.",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_param_146",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_miss_param_149",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_miss_param_168",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_long_context_7",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_long_context_12",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_long_context_14",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_long_context_32",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for GorillaFileSystem does not match the state with ground truth instance.",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_long_context_57",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_long_context_95",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for MessageAPI does not match the state with ground truth instance.",
+   "turns": 5
+  },
+  {
+   "id": "multi_turn_long_context_102",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_long_context_115",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_long_context_127",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 4
+  },
+  {
+   "id": "multi_turn_long_context_133",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_long_context_159",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_long_context_169",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 2
+  },
+  {
+   "id": "multi_turn_long_context_170",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 6
+  },
+  {
+   "id": "multi_turn_long_context_171",
+   "valid": false,
+   "error_type": "multi_turn:instance_state_mismatch",
+   "error": "Model instance for MessageAPI does not match the state with ground truth instance.",
+   "turns": 3
+  },
+  {
+   "id": "multi_turn_long_context_182",
+   "valid": true,
+   "error_type": null,
+   "error": "None",
+   "turns": 2
+  }
+ ]
+}

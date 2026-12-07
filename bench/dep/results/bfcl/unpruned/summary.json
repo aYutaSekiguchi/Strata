@@ -1,0 +1,58 @@
+{
+ "arm": "unpruned",
+ "source_runs": [
+  "gsq-iq3-unpruned-100"
+ ],
+ "tasks": 100,
+ "correct": 47,
+ "per_category": {
+  "multi_turn_base": {
+   "correct": 12,
+   "total": 25
+  },
+  "multi_turn_miss_func": {
+   "correct": 8,
+   "total": 25
+  },
+  "multi_turn_miss_param": {
+   "correct": 10,
+   "total": 25
+  },
+  "multi_turn_long_context": {
+   "correct": 17,
+   "total": 25
+  }
+ },
+ "requests": 1365,
+ "http_200": 1365,
+ "wall_s": 4508.5,
+ "capped_at_cap": 2,
+ "dep_recovery_triggered": 0,
+ "per_run": {
+  "gsq-iq3-unpruned-100": {
+   "requests": 1365,
+   "ok": 1365,
+   "wall_s": 4508.5,
+   "mean_wall_s": 3.3,
+   "prefill_tok_s_median": 198.6,
+   "decode_tok_s_median": 95.3,
+   "completion_tokens_median": 134,
+   "completion_tokens_max": 4096,
+   "capped_at_cap": 2,
+   "tool_calls": 1126,
+   "empty_tool_calls": 413,
+   "dep_select_reasons": [],
+   "dep_select_first": null,
+   "dep_recovery_receipts": 0,
+   "dep_recovery_missing_receipts": 1365,
+   "dep_recovery_triggered": 0,
+   "dep_recovery_outcomes": [],
+   "finish_reasons": [
+    "length",
+    "stop",
+    "tool_calls"
+   ],
+   "errors": []
+  }
+ }
+}

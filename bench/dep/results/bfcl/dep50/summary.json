@@ -1,0 +1,129 @@
+{
+ "arm": "dep50",
+ "source_runs": [
+  "gsq-iq3-50-s10",
+  "gsq-iq3-50-s15"
+ ],
+ "tasks": 100,
+ "correct": 48,
+ "per_category": {
+  "multi_turn_base": {
+   "correct": 17,
+   "total": 25
+  },
+  "multi_turn_miss_func": {
+   "correct": 8,
+   "total": 25
+  },
+  "multi_turn_miss_param": {
+   "correct": 7,
+   "total": 25
+  },
+  "multi_turn_long_context": {
+   "correct": 16,
+   "total": 25
+  }
+ },
+ "requests": 1387,
+ "http_200": 1387,
+ "wall_s": 12777.8,
+ "capped_at_cap": 5,
+ "dep_recovery_triggered": 31,
+ "per_run": {
+  "gsq-iq3-50-s10": {
+   "requests": 577,
+   "ok": 577,
+   "wall_s": 5598.5,
+   "mean_wall_s": 9.7,
+   "prefill_tok_s_median": 125.5,
+   "decode_tok_s_median": 64.5,
+   "completion_tokens_median": 152,
+   "completion_tokens_max": 4096,
+   "capped_at_cap": 1,
+   "tool_calls": 457,
+   "empty_tool_calls": 153,
+   "dep_select_reasons": [
+    "first",
+    "low_reuse",
+    "none"
+   ],
+   "dep_select_first": {
+    "triggered": true,
+    "reason": "first",
+    "status": "selected",
+    "reused_before": 0,
+    "prompt_tokens": 5239,
+    "window_tokens": 4096,
+    "window": 4096,
+    "reuse_below": 0.5,
+    "probe_ms": 4295.473,
+    "score_ms": 741.348,
+    "switch_ms": 5482.649,
+    "plan_hash": "ab3f226ad6eb4f57695ada5b1e3b0758c7350fd9d99b92c2e4650d6482a96b9c",
+    "probe_hash": "4e4edff913ecf11a",
+    "changed_from_previous": 3408,
+    "same_hash": false
+   },
+   "dep_recovery_receipts": 577,
+   "dep_recovery_missing_receipts": 0,
+   "dep_recovery_triggered": 13,
+   "dep_recovery_outcomes": [
+    "regenerated"
+   ],
+   "finish_reasons": [
+    "length",
+    "stop",
+    "tool_calls"
+   ],
+   "errors": []
+  },
+  "gsq-iq3-50-s15": {
+   "requests": 810,
+   "ok": 810,
+   "wall_s": 7179.3,
+   "mean_wall_s": 8.9,
+   "prefill_tok_s_median": 126.4,
+   "decode_tok_s_median": 64.3,
+   "completion_tokens_median": 155,
+   "completion_tokens_max": 4096,
+   "capped_at_cap": 4,
+   "tool_calls": 605,
+   "empty_tool_calls": 260,
+   "dep_select_reasons": [
+    "first",
+    "low_reuse",
+    "none"
+   ],
+   "dep_select_first": {
+    "triggered": true,
+    "reason": "first",
+    "status": "selected",
+    "reused_before": 0,
+    "prompt_tokens": 3013,
+    "window_tokens": 3013,
+    "window": 4096,
+    "reuse_below": 0.5,
+    "probe_ms": 3609.476,
+    "score_ms": 541.121,
+    "switch_ms": 2752.916,
+    "plan_hash": "4fdd4671c9d2aa87a3b5d78bf41753a59a5feda10879433f1be83c578350c1d8",
+    "probe_hash": "6283c2d9226ee0f2",
+    "changed_from_previous": 3736,
+    "same_hash": false
+   },
+   "dep_recovery_receipts": 810,
+   "dep_recovery_missing_receipts": 0,
+   "dep_recovery_triggered": 18,
+   "dep_recovery_outcomes": [
+    "exhausted",
+    "regenerated"
+   ],
+   "finish_reasons": [
+    "length",
+    "stop",
+    "tool_calls"
+   ],
+   "errors": []
+  }
+ }
+}

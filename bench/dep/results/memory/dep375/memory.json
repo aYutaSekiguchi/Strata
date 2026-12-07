@@ -1,0 +1,57 @@
+{
+ "arm": "dep375",
+ "vram_total_bytes": 34342961152,
+ "vram_baseline_bytes": 21643264,
+ "long_prompt_tokens": 96472,
+ "long_wall_s": 121.9,
+ "by_phase": {
+  "load": {
+   "samples": 44,
+   "vram_peak_gib": 22.13,
+   "ram_resident_peak_gib": 3.21,
+   "cgroup_current_peak_gib": 16.64,
+   "cgroup_memory_peak_gib": 16.86,
+   "cache_peak_gib": 15.43
+  },
+  "idle": {
+   "samples": 11,
+   "vram_peak_gib": 22.13,
+   "ram_resident_peak_gib": 3.3,
+   "cgroup_current_peak_gib": 15.75,
+   "cgroup_memory_peak_gib": 16.86,
+   "cache_peak_gib": 14.43
+  },
+  "short": {
+   "samples": 210,
+   "vram_peak_gib": 22.15,
+   "ram_resident_peak_gib": 3.5,
+   "cgroup_current_peak_gib": 19.73,
+   "cgroup_memory_peak_gib": 19.88,
+   "cache_peak_gib": 18.28
+  },
+  "long": {
+   "samples": 135,
+   "vram_peak_gib": 22.16,
+   "ram_resident_peak_gib": 3.44,
+   "cgroup_current_peak_gib": 18.12,
+   "cgroup_memory_peak_gib": 19.88,
+   "cache_peak_gib": 16.89
+  },
+  "after": {
+   "samples": 6,
+   "vram_peak_gib": 22.16,
+   "ram_resident_peak_gib": 3.55,
+   "cgroup_current_peak_gib": 11.84,
+   "cgroup_memory_peak_gib": 19.88,
+   "cache_peak_gib": 10.43
+  }
+ },
+ "overall": {
+  "vram_peak_gib": 22.16,
+  "ram_resident_peak_gib": 3.55,
+  "total_resident_peak_gib": 25.71,
+  "cgroup_memory_peak_gib": 19.88,
+  "expert_file_tier_gib": 0.0,
+  "footprint_incl_ssd_experts_gib": 25.71
+ }
+}

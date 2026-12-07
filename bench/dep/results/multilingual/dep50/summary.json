@@ -1,0 +1,107 @@
+{
+ "gmmlu_lite_sub": {
+  "correct": 558,
+  "total": 800,
+  "errors": 0,
+  "length_stops": 44,
+  "wall_s": 4856.4,
+  "by_language": {
+   "ar": {
+    "correct": 72,
+    "total": 100
+   },
+   "bn": {
+    "correct": 71,
+    "total": 100
+   },
+   "en": {
+    "correct": 83,
+    "total": 100
+   },
+   "hi": {
+    "correct": 63,
+    "total": 100
+   },
+   "ja": {
+    "correct": 70,
+    "total": 100
+   },
+   "ko": {
+    "correct": 70,
+    "total": 100
+   },
+   "sw": {
+    "correct": 57,
+    "total": 100
+   },
+   "zh": {
+    "correct": 72,
+    "total": 100
+   }
+  },
+  "by_cultural_label": {
+   "CS": {
+    "correct": 250,
+    "total": 400
+   },
+   "CA": {
+    "correct": 308,
+    "total": 400
+   }
+  }
+ },
+ "mgsm_sub": {
+  "correct": 636,
+  "total": 660,
+  "errors": 0,
+  "length_stops": 15,
+  "wall_s": 4473.9,
+  "by_language": {
+   "bn": {
+    "correct": 54,
+    "total": 60
+   },
+   "de": {
+    "correct": 60,
+    "total": 60
+   },
+   "en": {
+    "correct": 60,
+    "total": 60
+   },
+   "es": {
+    "correct": 58,
+    "total": 60
+   },
+   "fr": {
+    "correct": 59,
+    "total": 60
+   },
+   "ja": {
+    "correct": 57,
+    "total": 60
+   },
+   "ru": {
+    "correct": 57,
+    "total": 60
+   },
+   "sw": {
+    "correct": 57,
+    "total": 60
+   },
+   "te": {
+    "correct": 58,
+    "total": 60
+   },
+   "th": {
+    "correct": 58,
+    "total": 60
+   },
+   "zh": {
+    "correct": 58,
+    "total": 60
+   }
+  }
+ },
+ "arm": "dep50"
+}

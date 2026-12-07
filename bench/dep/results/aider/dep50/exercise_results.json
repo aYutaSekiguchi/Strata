@@ -1,0 +1,891 @@
+{
+ "arm": "dep50",
+ "source_run": "p19-gsq-iq3-50-aider48",
+ "total": 48,
+ "pass_at_1": 14,
+ "pass_at_2": 37,
+ "by_language": {
+  "cpp": {
+   "total": 8,
+   "pass_at_1": 1,
+   "pass_at_2": 7
+  },
+  "go": {
+   "total": 8,
+   "pass_at_1": 4,
+   "pass_at_2": 7
+  },
+  "java": {
+   "total": 8,
+   "pass_at_1": 3,
+   "pass_at_2": 5
+  },
+  "javascript": {
+   "total": 8,
+   "pass_at_1": 0,
+   "pass_at_2": 7
+  },
+  "python": {
+   "total": 8,
+   "pass_at_1": 3,
+   "pass_at_2": 8
+  },
+  "rust": {
+   "total": 8,
+   "pass_at_1": 3,
+   "pass_at_2": 3
+  }
+ },
+ "results": [
+  {
+   "task_id": "cpp/allergies",
+   "language": "cpp",
+   "exercise": "allergies",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 3071.2115795612335,
+   "prompt_tokens": 115748,
+   "completion_tokens": 143622,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "cpp/bank-account",
+   "language": "cpp",
+   "exercise": "bank-account",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 950.4409823417664,
+   "prompt_tokens": 11070,
+   "completion_tokens": 52958,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "cpp/gigasecond",
+   "language": "cpp",
+   "exercise": "gigasecond",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 2488.866313457489,
+   "prompt_tokens": 126650,
+   "completion_tokens": 138423,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "cpp/kindergarten-garden",
+   "language": "cpp",
+   "exercise": "kindergarten-garden",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 2137.3680443763733,
+   "prompt_tokens": 95376,
+   "completion_tokens": 107986,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "cpp/meetup",
+   "language": "cpp",
+   "exercise": "meetup",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 3902.0076611042023,
+   "prompt_tokens": 266379,
+   "completion_tokens": 181668,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "cpp/queen-attack",
+   "language": "cpp",
+   "exercise": "queen-attack",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 526.5715749263763,
+   "prompt_tokens": 25509,
+   "completion_tokens": 21828,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "cpp/space-age",
+   "language": "cpp",
+   "exercise": "space-age",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 2582.4125571250916,
+   "prompt_tokens": 41150,
+   "completion_tokens": 133321,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "cpp/zebra-puzzle",
+   "language": "cpp",
+   "exercise": "zebra-puzzle",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 1892.656014919281,
+   "prompt_tokens": 20683,
+   "completion_tokens": 100257,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "go/bottle-song",
+   "language": "go",
+   "exercise": "bottle-song",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 455.7369632720947,
+   "prompt_tokens": 8165,
+   "completion_tokens": 25506,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "go/counter",
+   "language": "go",
+   "exercise": "counter",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 1072.7650256156921,
+   "prompt_tokens": 12330,
+   "completion_tokens": 56840,
+   "test_timeouts": 0,
+   "malformed_responses": 1,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "go/dnd-character",
+   "language": "go",
+   "exercise": "dnd-character",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 64.07953453063965,
+   "prompt_tokens": 2983,
+   "completion_tokens": 3122,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "go/dominoes",
+   "language": "go",
+   "exercise": "dominoes",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 467.9737055301666,
+   "prompt_tokens": 2660,
+   "completion_tokens": 25114,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "go/pov",
+   "language": "go",
+   "exercise": "pov",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 470.1811304092407,
+   "prompt_tokens": 3211,
+   "completion_tokens": 25206,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "go/protein-translation",
+   "language": "go",
+   "exercise": "protein-translation",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 304.70433139801025,
+   "prompt_tokens": 6380,
+   "completion_tokens": 15343,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "go/robot-simulator",
+   "language": "go",
+   "exercise": "robot-simulator",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 974.381635427475,
+   "prompt_tokens": 10014,
+   "completion_tokens": 52635,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "go/simple-linked-list",
+   "language": "go",
+   "exercise": "simple-linked-list",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 328.9375298023224,
+   "prompt_tokens": 2485,
+   "completion_tokens": 17745,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "java/alphametics",
+   "language": "java",
+   "exercise": "alphametics",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 499.58907651901245,
+   "prompt_tokens": 2363,
+   "completion_tokens": 26320,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "java/bowling",
+   "language": "java",
+   "exercise": "bowling",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 914.4209532737732,
+   "prompt_tokens": 11137,
+   "completion_tokens": 51128,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "java/connect",
+   "language": "java",
+   "exercise": "connect",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 1019.9232833385468,
+   "prompt_tokens": 7631,
+   "completion_tokens": 52827,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "java/forth",
+   "language": "java",
+   "exercise": "forth",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 1001.0718512535095,
+   "prompt_tokens": 49772,
+   "completion_tokens": 52842,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "java/pov",
+   "language": "java",
+   "exercise": "pov",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 193.41795229911804,
+   "prompt_tokens": 3416,
+   "completion_tokens": 9358,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "java/rational-numbers",
+   "language": "java",
+   "exercise": "rational-numbers",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 1042.9188504219055,
+   "prompt_tokens": 16059,
+   "completion_tokens": 58460,
+   "test_timeouts": 0,
+   "malformed_responses": 1,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "java/twelve-days",
+   "language": "java",
+   "exercise": "twelve-days",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 284.73339557647705,
+   "prompt_tokens": 2910,
+   "completion_tokens": 16055,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "java/wordy",
+   "language": "java",
+   "exercise": "wordy",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 605.9697315692902,
+   "prompt_tokens": 24786,
+   "completion_tokens": 27568,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "javascript/affine-cipher",
+   "language": "javascript",
+   "exercise": "affine-cipher",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 631.1241753101349,
+   "prompt_tokens": 7882,
+   "completion_tokens": 33078,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "javascript/book-store",
+   "language": "javascript",
+   "exercise": "book-store",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 915.4813449382782,
+   "prompt_tokens": 25514,
+   "completion_tokens": 50718,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "javascript/go-counting",
+   "language": "javascript",
+   "exercise": "go-counting",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 458.3576467037201,
+   "prompt_tokens": 9001,
+   "completion_tokens": 26614,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "javascript/house",
+   "language": "javascript",
+   "exercise": "house",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 146.73023509979248,
+   "prompt_tokens": 12730,
+   "completion_tokens": 5232,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "javascript/react",
+   "language": "javascript",
+   "exercise": "react",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 904.4796495437622,
+   "prompt_tokens": 6170,
+   "completion_tokens": 51051,
+   "test_timeouts": 1,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "javascript/say",
+   "language": "javascript",
+   "exercise": "say",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 440.2007739543915,
+   "prompt_tokens": 6961,
+   "completion_tokens": 25529,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "javascript/space-age",
+   "language": "javascript",
+   "exercise": "space-age",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 504.79387855529785,
+   "prompt_tokens": 7362,
+   "completion_tokens": 29606,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "javascript/twelve-days",
+   "language": "javascript",
+   "exercise": "twelve-days",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 270.3060209751129,
+   "prompt_tokens": 13091,
+   "completion_tokens": 14666,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "python/book-store",
+   "language": "python",
+   "exercise": "book-store",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 870.6270141601562,
+   "prompt_tokens": 8128,
+   "completion_tokens": 49651,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "python/bottle-song",
+   "language": "python",
+   "exercise": "bottle-song",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 242.54900646209717,
+   "prompt_tokens": 2546,
+   "completion_tokens": 12179,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "python/bowling",
+   "language": "python",
+   "exercise": "bowling",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 460.37324357032776,
+   "prompt_tokens": 2990,
+   "completion_tokens": 25627,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "python/list-ops",
+   "language": "python",
+   "exercise": "list-ops",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 176.07054209709167,
+   "prompt_tokens": 6313,
+   "completion_tokens": 9514,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "python/phone-number",
+   "language": "python",
+   "exercise": "phone-number",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 211.1140775680542,
+   "prompt_tokens": 7101,
+   "completion_tokens": 9812,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "python/react",
+   "language": "python",
+   "exercise": "react",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 865.1482694149017,
+   "prompt_tokens": 9450,
+   "completion_tokens": 49495,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "python/rest-api",
+   "language": "python",
+   "exercise": "rest-api",
+   "tests_outcomes": [
+    false,
+    true
+   ],
+   "pass_at_1": false,
+   "pass_at_2": true,
+   "duration_s": 888.7143411636353,
+   "prompt_tokens": 10977,
+   "completion_tokens": 51850,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "python/two-bucket",
+   "language": "python",
+   "exercise": "two-bucket",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 453.71584606170654,
+   "prompt_tokens": 2911,
+   "completion_tokens": 25097,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "rust/alphametics",
+   "language": "rust",
+   "exercise": "alphametics",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 941.1561195850372,
+   "prompt_tokens": 6211,
+   "completion_tokens": 51401,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "rust/dot-dsl",
+   "language": "rust",
+   "exercise": "dot-dsl",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 532.3193593025208,
+   "prompt_tokens": 8597,
+   "completion_tokens": 26915,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "rust/doubly-linked-list",
+   "language": "rust",
+   "exercise": "doubly-linked-list",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 990.7662880420685,
+   "prompt_tokens": 14048,
+   "completion_tokens": 54715,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "rust/grade-school",
+   "language": "rust",
+   "exercise": "grade-school",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 411.1592001914978,
+   "prompt_tokens": 2578,
+   "completion_tokens": 23818,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "rust/luhn-from",
+   "language": "rust",
+   "exercise": "luhn-from",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 414.2131793498993,
+   "prompt_tokens": 2383,
+   "completion_tokens": 25072,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "rust/react",
+   "language": "rust",
+   "exercise": "react",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 663.5355916023254,
+   "prompt_tokens": 10171,
+   "completion_tokens": 36554,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "rust/scale-generator",
+   "language": "rust",
+   "exercise": "scale-generator",
+   "tests_outcomes": [
+    false,
+    false
+   ],
+   "pass_at_1": false,
+   "pass_at_2": false,
+   "duration_s": 895.7605266571045,
+   "prompt_tokens": 9396,
+   "completion_tokens": 51424,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  },
+  {
+   "task_id": "rust/wordy",
+   "language": "rust",
+   "exercise": "wordy",
+   "tests_outcomes": [
+    true
+   ],
+   "pass_at_1": true,
+   "pass_at_2": true,
+   "duration_s": 434.6705975532532,
+   "prompt_tokens": 2473,
+   "completion_tokens": 26447,
+   "test_timeouts": 0,
+   "malformed_responses": 0,
+   "context_exhaustions": 0,
+   "syntax_errors": 0
+  }
+ ]
+}
