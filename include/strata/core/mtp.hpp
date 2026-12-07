@@ -93,6 +93,7 @@ public:
     /// While the experts are lent no decode pass may run: `draft`, `draft_first`, `chain_launch` and `record_rest`
     /// refuse (with `err`), rather than read the prompt's staged bytes as experts.
     uint64_t experts_bytes() const;    ///< 0: this drafter does not own the experts (shared weights: --batch-mtp)
+    uint64_t expert_ram_bytes() const { return experts_host_ ? experts_bytes() : 0; }
     void* experts_base() const { return experts_; }   ///< the bytes the room's slots are carved from
     bool experts_resident() const { return experts_ != nullptr && !experts_lent_; }
     bool experts_lend(std::string& err);      ///< snapshot to pinned host (the block stays in place)
@@ -103,6 +104,7 @@ public:
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
+    bool reset_plan_kv(std::string& err);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
     uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const;

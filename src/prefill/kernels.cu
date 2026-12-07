@@ -2332,6 +2332,34 @@ __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32
     const int64_t r = i / per, j = i % per;
     reinterpret_cast<uint4*>(dst)[r * per + j] = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
 }
+template<bool Half>
+__global__ void dep_routed_norms_kernel(const float* D, const int32_t* slot, const float* w,
+                                       const float* row_sd, int rows, float* norms) {
+    const int i = (int) blockIdx.x;
+    const int r = slot[i];
+    if (r < 0 || r >= rows) {
+        if (threadIdx.x == 0) norms[i] = NAN;
+        return;
+    }
+    __shared__ float partial[128];
+    const int lane = (int) threadIdx.x;
+    float sum = 0.0f;
+    for (int d = lane; d < N; d += 128) {
+        const int64_t j = (int64_t) r * N + d;
+        float v = Half ? __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(D)[j])) : D[j];
+        if (row_sd) v *= row_sd[r];
+        v *= w[i];
+        sum = fmaf(v, v, sum);
+    }
+    partial[lane] = sum;
+    __syncthreads();
+    for (int n = 64; n > 0; n >>= 1) {
+        if (lane < n) partial[lane] += partial[lane + n];
+        __syncthreads();
+    }
+    if (lane == 0) norms[i] = sqrtf(partial[0]);
+}
+
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const float* __restrict__ shared,
                                    const float* __restrict__ sg, float* __restrict__ bo, int64_t T,
@@ -3418,6 +3446,15 @@ void peer_scatter_add(float* sum, const float* rows, const float* wk, const int3
     if (n <= 0) return;
     peer_scatter_add_kernel<<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n);
     check("peer_scatter_add");
+}
+void dep_routed_norms(const float* D, const int32_t* slot, const float* w, const float* row_sd,
+                      int64_t T, bool half, float* norms, void* stream) {
+    const int rows = (int) (T * KU);
+    if (half)
+        dep_routed_norms_kernel<true><<<rows, 128, 0, (cudaStream_t) stream>>>(D, slot, w, row_sd, rows, norms);
+    else
+        dep_routed_norms_kernel<false><<<rows, 128, 0, (cudaStream_t) stream>>>(D, slot, w, row_sd, rows, norms);
+    check("dep_routed_norms");
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd) {

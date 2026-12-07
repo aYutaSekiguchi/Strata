@@ -1526,6 +1526,15 @@ void MtpDrafter::kv_restore(int64_t upto) {
     cudaStreamSynchronize(cs_);
 }
 
+bool MtpDrafter::reset_plan_kv(std::string& err) {
+    const OnDevice on_device(device_);
+    if (!g_ || !cs_ || chain_live_) { err = "mtp: cannot reset draft state for plan switch"; return false; }
+    set_cell_floor(0);
+    qsa_state_zero(st_, *g_, cs_);
+    if (cudaGetLastError() != cudaSuccess) { err = "mtp: clearing draft state failed"; return false; }
+    return idle(err);
+}
+
 bool MtpDrafter::prepare_prefill(std::string& err) {
     const OnDevice on_device(device_);
     const int64_t per_row = 1 + 4 + g_->n_head;

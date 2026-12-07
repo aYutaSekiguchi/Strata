@@ -52,6 +52,7 @@
 //     comparisons and that is the right trade here: n = 512, every comparison is independent, and the old
 //     version was O(k*n) with a serial `exp` inside.
 #include "strata/kernels/router_top10.hpp"
+#include "strata/core/dep_plan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -403,6 +404,67 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
 }
 #endif
 
+// A warp per row. Eligibility stays separate from softmax probabilities, so
+// even underflow cannot turn a forbidden expert into a tie winner.
+__global__ void dep_router_kernel(const float* logits, const uint32_t* allow, int32_t* ids, float* weights) {
+    constexpr int E = core::DepPlan::experts, K = core::DepPlan::k;
+    const int lane = (int) threadIdx.x;
+    const int row = (int) blockIdx.x;
+    logits += (size_t) row * E;
+    ids += (size_t) row * K;
+    weights += (size_t) row * K;
+    float value[E / 32];
+    float top = -INFINITY;
+    int bad = 0;
+    for (int i = 0; i < E / 32; ++i) {
+        const float x = logits[32 * i + lane];
+        bad |= !isfinite(x);
+        top = fmaxf(top, x);
+        value[i] = (allow[i] & (uint32_t{1} << lane)) ? x : -INFINITY;
+    }
+    for (int step = 16; step > 0; step >>= 1) {
+        top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, step, 32));
+        bad |= __shfl_xor_sync(0xffffffffu, bad, step, 32);
+    }
+#ifdef __HIP_PLATFORM_AMD__
+    if (bad) { __builtin_trap(); return; }
+#else
+    if (bad) { __trap(); return; }
+#endif
+
+    float total = 0.0f;
+    for (int i = 0; i < E / 32; ++i) total += expf(logits[32 * i + lane] - top);
+    for (int step = 16; step > 0; step >>= 1)
+        total += __shfl_xor_sync(0xffffffffu, total, step, 32);
+
+    float selected = 0.0f, sum = 0.0f;
+    for (int rank = 0; rank < K; ++rank) {
+        float best = -INFINITY;
+        int id = E;
+        for (int i = 0; i < E / 32; ++i) {
+            if (value[i] > best) { best = value[i]; id = 32 * i + lane; }
+        }
+        for (int step = 16; step > 0; step >>= 1) {
+            const float x = __shfl_xor_sync(0xffffffffu, best, step, 32);
+            const int j = __shfl_xor_sync(0xffffffffu, id, step, 32);
+            if (x > best || (x == best && j < id)) { best = x; id = j; }
+        }
+#ifdef __HIP_PLATFORM_AMD__
+        if (id == E) { __builtin_trap(); return; }
+#else
+        if (id == E) { __trap(); return; }
+#endif
+        if ((id & 31) == lane) value[id / 32] = -INFINITY;
+        if (lane == 0) ids[rank] = id;
+        const float e = expf(best - top);
+        sum += e;
+        if (lane == rank) selected = e;
+    }
+    // Strata's ordinary router floors the sum of the selected probabilities
+    // at 2^-14. Keep that floor in the original full-distribution units.
+    if (lane < K) weights[lane] = selected / fmaxf(sum, total * 0x1p-14f);
+}
+
 }  // namespace
 
 bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
@@ -417,6 +479,17 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
     (void) variant;
     return false;
 #endif
+}
+
+void dep_router_top10(const float* logits, int rows, const uint32_t* allowed,
+                      int32_t* ids, float* weights, void* stream) {
+    dep_router_kernel<<<(unsigned) rows, 32, 0, (cudaStream_t) stream>>>(logits, allowed, ids, weights);
+    const auto rc = cudaGetLastError();
+    const auto sync = rc == cudaSuccess && stream == nullptr ? cudaDeviceSynchronize() : rc;
+    if (sync != cudaSuccess) {
+        std::fprintf(stderr, "DEP masked router: %s\n", cudaGetErrorString(sync));
+        std::exit(1);
+    }
 }
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,

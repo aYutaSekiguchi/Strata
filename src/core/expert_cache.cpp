@@ -763,6 +763,7 @@ void ExpertCache::close() {
     fills_ = 0;
     admitted_ = 0;
     sealed_ = false;
+    admissions_closed_ = false;
     layer_next_.clear();
 }
 
@@ -783,6 +784,7 @@ int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
+    if (admissions_closed_) return kNotResident;
     if (sealed_) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);

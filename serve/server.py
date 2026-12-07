@@ -85,6 +85,7 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import dep_recovery  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -224,6 +225,83 @@ VISION_START = "<|vision_start|>"
 REPEAT_STOP_TOKENS = 256
 ANSWER_ROOM_MIN_CAP = 1024    # 0.1.45: from this max_tokens on, thinking without a budget is closed early enough to leave room to answer
 ANSWER_RESERVE_MIN = 512     # #984: the tokens kept for the answer when a thinking budget is cut down to fit max_tokens
+ANSWER_RESERVE_MAX = 8192    # a quarter of a 128K reply is 32K: past this the thinking is worth more than the answer room
+
+
+def thinking_budget(service, thinking, max_new, sampling):
+    """The thinking budget of one pass (#123: read after the sampling merge, so a budget shared through
+    POST /settings counts).  Two independent things: a budget the request itself asked for, clamped so the reply is
+    not cut off while still thinking (#984, whatever `answer_room` says), and the automatic one of 0.1.45 that leaves
+    the answer room on a capped reply - that one is off when the config says `answer_room: false`."""
+    requested = service.reasoning_budget(sampling) if thinking else None
+    if requested is not None:
+        if max_new <= 0:
+            return requested
+        reserve = answer_reserve(max_new)
+        if requested <= max_new - reserve:
+            return requested
+        print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
+              f"the answer (budget {requested})", flush=True)
+        return max(1, max_new - reserve)
+    if not (thinking and service.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP):
+        return None
+    # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's harness
+    # sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got the cut-off in the
+    # middle of the thinking and NO answer, so thinking is closed early enough to leave the answer its quarter of the
+    # cap, or ANSWER_RESERVE_MAX of it on a long reply (the budget's wrap-up: a short closing sentence, </think>, the
+    # answer), never more than half of max_tokens.  Below ANSWER_ROOM_MIN_CAP the reply is as it was.
+    budget = max_new - answer_reserve(max_new)
+    if max_new <= 32768:
+        print(f"[strata] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
+              "(\"answer_room\": false in the config turns this off)", flush=True)
+    return budget
+
+def answer_reserve(max_new: int) -> int:
+    """The tokens kept for the answer: a quarter of the reply up to ANSWER_RESERVE_MAX, never below the floor."""
+    return min(max(ANSWER_RESERVE_MIN, min(max_new // 4, ANSWER_RESERVE_MAX)), max_new // 2)
+
+
+def dep_probe_ids(tok, render, messages, window):
+    """The DEP probe's prompt: the conversation water-filled to `window` tokens, so the short message that carries the
+    task survives next to the long tool logs (a contiguous tail slice keeps only the last log).  Each message has a cap
+    - `C`, but `max(32, C // 2)` for a tool result - and one over its cap keeps its first and last half.
+    None: no messages (a raw completion; the engine's tail slice stands), an image part, or a conversation that cannot
+    be squeezed into the window (the probe must never be longer than the window the engine asked for)."""
+    # an image part cannot be rebuilt from text: such a request keeps the engine's slice
+    if not messages or any(m.get("content") is not None and not isinstance(m.get("content"), str) for m in messages):
+        return None
+    ids_of = [tok.encode(str(m.get("content") or "")) for m in messages]
+    if sum(len(i) for i in ids_of) <= window:
+        return None                      # the tail slice is the whole prompt already
+
+    def rendered(cap):
+        # every turn stays in: a turn dropped here could take an assistant tool_calls' results with it
+        probe = []
+        for m, ids in zip(messages, ids_of):
+            room = max(32, cap // 2) if m.get("role") == "tool" else cap
+            if not ids or len(ids) <= room:     # a tool_calls turn has no content: it stays whole, with its results
+                probe.append(m)
+                continue
+            head = room // 2
+            probe.append({**m, "content": tok.decode(ids[:head] + ids[len(ids) - (room - head):])})
+        return render(probe)
+
+    low, high, best = 32, window, None     # the largest cap whose render still fits: the filler's water level
+    for _ in range(12):
+        cap = (low + high) // 2
+        if cap <= low:
+            break
+        if len(rendered(cap)) <= window:
+            best, low = cap, cap
+        else:
+            high = cap
+    if best is None:
+        return None
+    ids = rendered(best)
+    while len(ids) > window and best > 32:  # the template's framing is not linear in the cap
+        best = max(32, best * 3 // 4)
+        ids = rendered(best)
+    return ids if len(ids) <= window else None
 # #123: what closes the thinking when it reaches reasoning_budget_tokens (the model's own end-of-thinking tag after it)
 # #1053 (opt-in "reasoning_close_retry": true): a reply that ends on its stop token still inside <think>, with no answer
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
@@ -234,6 +312,11 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 # continues from the live session.  Without it the engine ran a window or two past the cut, and the next pass read the
 # whole reasoning again from the checkpoint before it.  The server's own key in `sampling`, never a client's.
 HOLD_KEY = "_strata_hold"
+DEP_SELECT_KEY = object()
+PROBE_KEY = object()     # a selecting request's probe prompt, rendered once the engine names the window it asks for
+BASE_KEY = object()      # the plan this request's recovery starts from, read once: the engine's own file may be rewritten
+RECOVERY_PARSER_KEY = object()  # internal parser config for Stage-3 reasoning-only jitter detection in _generate_recovery
+RECOVERY_STOP_IDS_KEY = object()  # stop token ids held during streaming recovery until self.last/restore finishes
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -418,7 +501,7 @@ class MockEngine:
         self.cycle = bool(cycle)
         self.last_prompt: list[int] = []
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, parser_cls=None, tok=None):
         self.last_prompt = list(ids)
         self.last_embeddings = embeddings
         if len(self.scripts) > 1:
@@ -1051,6 +1134,110 @@ class _RequestOwned:
         self._store(obj)[self.name] = value
 
 
+class RecoveryStream:
+    """Zone-aware token gate for streaming DEP recovery.
+
+    A token is handed to the client as soon as it is safe: reasoning text and ordinary answer prose
+    stream live.  A fragile zone is held instead - a tool call (``call``/``rcall`` or a tag still
+    arriving), a Markdown fenced code block in the answer, or a character split across tokens - and
+    flushed whole when the zone closes.  Holding a suffix (never emitting out of order) keeps the
+    emitted stream a clean prefix, so a recovery cut can drop the unemitted tail and append retry
+    tokens without a half tag, a half UTF-8 character or a half JSON argument on the wire."""
+
+    def __init__(self, parser, detok):
+        self.emitted_tokens = []      # everything the client has seen, in order (for a parser replay)
+        self.parser, self.detok = parser, detok
+        self.buf = []                 # [(token, text)] held for the open fragile zone
+        self.segment = 0              # tokens fed since the last reset (retry tokens)
+        self.model_base = 0           # model-stream index of the first token fed after the reset
+        self.think_closed = None      # model index right after </think> once it has been emitted
+        self._pending_think_closed = None
+        self.last_char = ""
+        self._prev_state = parser.state
+
+    # -- state -------------------------------------------------------------
+    def _safe(self) -> bool:
+        p, d = self.parser, self.detok
+        if d.pending():                                  # a character is split across tokens
+            return False
+        if (p.buf and p.buf.strip()) or getattr(p, "_held", ""):   # a tag is still arriving
+            return False                                 # (trailing newlines held before a call are safe)
+        if p.state in ("call", "rcall", "json") or getattr(p, "pending", None):
+            return False                                 # never split a tool call or its JSON
+        if p.state == "content":
+            if p.fence:
+                return False                             # inside ``` ... ``` (or ~~~)
+            line = p.line.lstrip()
+            if line[:1] in ("`", "~"):
+                ch = line[0]
+                run = len(line) - len(line.lstrip(ch))
+                if run >= 3 or not line[run:]:
+                    return False                         # an opener, or ticks that may become one
+        return True
+
+    def _flush(self) -> list:
+        tokens = [t for t, _ in self.buf]
+        text = "".join(s for _, s in self.buf)
+        if tokens:
+            self.emitted_tokens.extend(tokens)
+        if text:
+            self.last_char = text[-1]
+        if self._pending_think_closed is not None and self.think_closed is None:
+            self.think_closed = self._pending_think_closed
+        self._pending_think_closed = None
+        self.buf = []
+        return tokens
+
+    # -- the gate ----------------------------------------------------------
+    def feed(self, token) -> list:
+        text = self.detok.push(token)
+        self.parser.feed(text)
+        self.buf.append((token, text))
+        self.segment += 1
+        if (self._prev_state == "reasoning" and self.parser.state == "content"
+                and self.think_closed is None and self._pending_think_closed is None):
+            self._pending_think_closed = self.model_base + self.segment
+        self._prev_state = self.parser.state
+        return self._flush() if self._safe() else []
+
+    def discard(self) -> None:
+        """Drop the unemitted fragile tail (the client never saw it)."""
+        self.buf = []
+        self._pending_think_closed = None
+
+    def flush_all(self) -> list:
+        """End of output: an unclosed fence or call is flushed as it is rather than lost."""
+        return self._flush()
+
+    def reset(self, parser, detok, model_base: int) -> None:
+        """A retry starts: rebuild the client-side parser from what was really emitted, and map the
+        next retry token to `model_base` (the length of the retained prefix)."""
+        self.parser, self.detok, self.model_base = parser, detok, model_base
+        self.segment, self.buf, self._pending_think_closed = 0, [], None
+        for token in self.emitted_tokens:
+            self.parser.feed(self.detok.push(token))
+        self._prev_state = self.parser.state
+
+    def separator(self, tok) -> list:
+        """A clean newline before appended retry text, when the cut left a word or line unfinished:
+        the client text is never erased, so the retry has to start on a fresh line instead of
+        gluing onto it.  Not inside a tool call (the gate never emits there) and not after
+        whitespace."""
+        if not self.emitted_tokens or self.last_char in ("", "\n", "\r", " ", "\t"):
+            return []
+        if self.parser.state not in ("reasoning", "content"):
+            return []
+        out = []
+        for token in tok.encode("\n", parse_special=True):
+            text = self.detok.push(token)
+            self.parser.feed(text)
+            self.emitted_tokens.append(token)
+            out.append(token)
+        self._prev_state = self.parser.state
+        self.last_char = "\n"
+        return out
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1174,29 +1361,7 @@ class StrataEngine:
         ready_q: queue.Queue = queue.Queue()
         threading.Thread(target=self._ready_pump, args=(self.proc, ready_q), daemon=True).start()
         ready_deadline = None if ENGINE_READY_S is None else time.monotonic() + ENGINE_READY_S
-        timed_out = False
-        while True:
-            left = None if ready_deadline is None else ready_deadline - time.monotonic()
-            if left is not None and left <= 0:
-                timed_out = True
-                break
-            try:
-                line = ready_q.get(timeout=left)
-            except queue.Empty:
-                continue
-            if line is None:
-                break
-            if line.startswith("INFO "):
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
-            if line.startswith("READY"):
-                f = line.split()
-                self.max_context = int(f[1])
-                self.can_stop = "stop" in f[2:]
-                self.can_hold = "hold" in f[2:]
-                self.can_hold_batch = "holdb" in f[2:]
-                break
+        timed_out = self._read_ready(ready_q, ready_deadline)
         loading.set()
         if self.max_context <= 0:
             if timed_out:                               # still loading, or hung: end it, so the turn is not held for good
@@ -1444,6 +1609,34 @@ class StrataEngine:
 
     RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
 
+    def _read_ready(self, lines: queue.Queue, deadline: float | None) -> bool:
+        """Read startup INFO and READY. Return true only when the deadline expires."""
+        while True:
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                return True
+            try:
+                line = lines.get(timeout=left)
+            except queue.Empty:
+                continue
+            if line is None:
+                return False
+            if line.startswith("INFO "):
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    self.info[k] = int(v) if k not in ("dep_plan_default", "dep_plan_ids") and v.lstrip("-").isdigit() else v
+            if line.startswith("READY"):
+                f = line.split()
+                self.max_context = int(f[1])
+                self.can_stop = "stop" in f[2:]
+                self.can_hold = "hold" in f[2:]
+                self.can_hold_batch = "holdb" in f[2:]
+                return False
+
+    @property
+    def dep_select_enabled(self) -> bool:
+        return self.info.get("dep_select") == 1
+
     @staticmethod
     def _ready_pump(proc, out: queue.Queue) -> None:
         """The engine's first lines up to READY, for a read that can time out; None when its output closed first."""
@@ -1516,6 +1709,24 @@ class StrataEngine:
                     self.last[key] = int(value)
                 except ValueError:
                     pass
+            elif key == "prefix_invalidation" and value in ("none", "plan_switch", "recovery", "dep_probe"):
+                self.last["prefix_reuse"] = {
+                    "reused_tokens": self.last["reused"],
+                    "newly_prefilled_tokens": self.last["prompt_read"],
+                    "invalidated": value != "none",
+                    "invalidation_reason": value if value != "none" else None,
+                }
+
+    def _attach_expert_tiers(self, tier, active):
+        if tier is not None and active is not None:
+            mode = self.info.get("tier_mode")
+            self.last["expert_tiers"] = {
+                **tier, **active, "residency_mode": mode,
+                "gpu_count_basis": "accepted_rows" if mode == "gpu-only" else "decode_cache",
+                "resident_bytes": {key: self.info.get(f"tier_{key}_bytes")
+                                   for key in ("gpu", "gpu_allocated", "ram", "file_only")},
+                "mtp_expert_bytes": {key: self.info.get(f"mtp_expert_{key}_bytes") for key in ("vram", "ram")},
+            }
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -1662,6 +1873,8 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        if FROZEN_PLAN_FIELD in sampling:
+            keys += " plan=" + checked_frozen_plan_id(sampling[FROZEN_PLAN_FIELD])
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -2667,7 +2880,459 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+    def _recovery_control(self, command, expected, digest):
+        self._send(command)
+        timeout = float(self.silence_s or 120)
+        while True:
+            try:
+                line = self.lines.get(timeout=timeout)
+            except queue.Empty:
+                raise EngineDied("DEP recovery switch did not complete") from None
+            if line is None:
+                raise EngineDied("DEP recovery switch lost the engine")
+            if line.startswith("DEP_SWITCH_PROGRESS "):
+                continue
+            if line.startswith("ERR "):
+                raise ValueError(line.strip())
+            fields = line.split()
+            if len(fields) != 4 or fields[:3] != ["RECOVERY", expected, digest]:
+                raise EngineDied("unexpected DEP recovery switch receipt")
+            return float(fields[3])
+
+    def _hold_left(self, hold, prefix, parser_cls, tok):
+        """The reasoning tokens the hold's budget still allows after prefix, by the chat loop's own parser rules:
+        only reasoning tokens are charged, and a closing tag split across tokens ends the thinking too (the parser
+        reassembles it, so the tag's id alone never decides).  None once the reply has left the thinking."""
+        parser, detok, thought = parser_cls(thinking=True), Detokenizer(tok), 0
+        for token in prefix:
+            parser.feed(detok.push(token))
+            thought += parser.state in ("reasoning", "rcall")
+        return int(hold[0]) - thought if parser.state in ("reasoning", "rcall") else None
+
+    def _generate_recovery(self, ids, max_new, req, cancel, parser_cls=OutputParser, tok=None):
+        plan_id = resolve_frozen_plan(self, req)
+        # dyn_online: the plan the engine selected for this request is the base (its DEP_SELECT_PLAN file)
+        selected = getattr(self, "effective_plan_path", None) if self.dep_select_enabled and FROZEN_PLAN_FIELD not in req else None
+        if (str(self.info.get("dep_recovery")) != "1" or not (plan_id or selected) or top_logprobs(req) is not None
+                or any(req.get(key) for key in ("logit_bias", "strata_tune", "strata_prefix"))):
+            raise ValueError("frozen recovery needs a registered plan or a selected plan, and a text request")
+        args = self.spawn[1]
+        max_recover = int(args[args.index("--dep-recover-max") + 1]) if "--dep-recover-max" in args else dep_recovery.RECOVER_MAX
+        if not 1 <= max_recover <= dep_recovery.RECOVER_LIMIT:
+            raise ValueError("invalid --dep-recover-max")
+        # one budget per HTTP request: every engine pass of a thinking request shares it (created by the chat handler)
+        ledger = req.get(dep_recovery.LEDGER)
+        ledger = dep_recovery.Ledger() if ledger is None else ledger
+        if ledger.limit is None:
+            ledger.limit = max_recover
+        hold = req.get(HOLD_KEY)   # the thinking budget's pass: (reasoning tokens left when it starts, </think>'s id)
+        seed = int(req.get("seed") or 0)
+        sampled = (req.get("temperature") or 0) > 0
+        tok_obj = tok or getattr(self, "tok", None)
+        p_snap = req.get(RECOVERY_PARSER_KEY)
+        stop_ids = req.get(RECOVERY_STOP_IDS_KEY) or ()
+        streaming = bool(req.get("stream"))
+
+        def make_tracker():
+            if tok_obj is None:
+                return None, None
+            if p_snap is not None:
+                if isinstance(p_snap, tuple) and len(p_snap) == 2 and hasattr(p_snap[0], "feed"):
+                    import copy
+                    return copy.deepcopy(p_snap[0]), p_snap[1].clone()
+                in_thinking, p_tools, p_recover, p_decl, p_def = p_snap
+                return parser_cls(thinking=in_thinking, tools=p_tools, stream_tools=True,
+                                  recover=p_recover, declared_only=p_decl, deferred=p_def), Detokenizer(tok_obj)
+            if hold is not None:
+                return parser_cls(thinking=True), Detokenizer(tok_obj)
+            return None, None
+
+        def step_parser(p, d, token):
+            if p is None:
+                return False, False
+            was_tool = p.state in ("call", "rcall")
+            p.feed(d.push(token))
+            in_reason = p.state == "reasoning" and not getattr(p, "pending", None)
+            in_tool = was_tool or p.state in ("call", "rcall") or bool(getattr(p, "pending", None))
+            return in_reason, in_tool
+
+        tail = dep_recovery.LoopTail()
+        init_parser, init_detok = make_tracker()
+        gate = None
+        if streaming:
+            g_parser, g_detok = make_tracker()
+            if g_parser is not None:
+                gate = RecoveryStream(g_parser, g_detok)
+        generated = []
+        # Operator-only fault injection to exercise the transaction on the device.
+        forced = os.environ.get("STRATA_DEP_RECOVERY_TEST_AT")
+        if forced is not None and (not forced.isdecimal() or not 33 <= int(forced) <= 1024):
+            raise ValueError("invalid operator DEP recovery injection step")
+        started = time.perf_counter()
+        before_initial = getattr(self, "last", None)
+        fresh_since = time.time()     # a plan file older than this request is the previous request's selection
+        initial = self._generate(ids, max_new, req, cancel)
+        match = None
+        match_kind = None
+        held_stop = None
+        try:
+            for token in initial:
+                if token is None:
+                    yield None
+                    continue
+                generated.append(token)
+                if gate is not None and token in stop_ids:
+                    held_stop = token
+                    break
+                in_reason, in_tool = step_parser(init_parser, init_detok, token)
+                match = tail.update(generated, reasoning=in_reason, in_tool=in_tool)
+                if match:
+                    match_kind = tail.last_kind
+                if forced is not None and len(generated) == int(forced):
+                    match = (1, int(forced) - dep_recovery.MIN_WINDOW)
+                    match_kind = "forced"
+                if gate is not None:
+                    for out in gate.feed(token):
+                        yield out
+                if match:
+                    break
+        finally:
+            initial.close()    # STOP + drain when the detector cuts an active decode
+        if cancel.is_set():
+            return
+        initial_receipt = getattr(self, "last", None)
+        if initial_receipt is before_initial or initial_receipt.get("generated", 0) < len(generated):
+            raise EngineDied("DEP recovery did not receive the initial decode receipt")
+        base_stats = dict(initial_receipt)
+        # read after the initial pass: its own online selection (DEP_SELECT_PLAN) is the plan the engine now serves
+        # the engine overwrites that path on its next selection, so keep what this request read: a later pass (the answer
+        # after the wrap) makes no selection of its own and would otherwise read a file that is gone or is not its own
+        pool = req.get(BASE_KEY)
+        pool = {} if pool is None else pool   # the pass's own holder: an empty dict is still the request's, not a new one
+        selected = getattr(self, "effective_plan_path", None) if self.dep_select_enabled and FROZEN_PLAN_FIELD not in req else None
+        base = None
+        if selected:
+            fresh = dep_recovery.read_base(Path(selected)) if Path(selected).exists() else None
+            # the engine prints DEP_SELECT_PLAN after writing it: an old file is the previous request's selection
+            if fresh is not None and Path(selected).stat().st_mtime >= fresh_since:
+                base = fresh
+                pool["plan"] = fresh
+        if base is None and selected is not None:
+            # a "kept" request makes no selection of its own, so its file is the previous request's: the engine still
+            # serves the plan that request selected, and a recovery has to swap from that plan - not from the one the
+            # engine was started with.  The receipt names the hash the engine is really on.
+            served = getattr(self, "effective_plan", None)
+            kept_hash = (initial_receipt.get("strata_dep_select") or {}).get("plan_hash")
+            if served is not None and kept_hash == dep_recovery.fingerprint(served):
+                base = served
+                pool["plan"] = served
+        if base is None:                     # no selection of its own this pass (short prompt, or a later pass): the
+            base = pool.get("plan")          # plan the earlier pass read, else the one the engine was started with
+        if base is None:
+            registry = Path(self.spawn[2]) / args[args.index("--frozen-plan-dir") + 1]
+            base = dep_recovery.read_base(dep_recovery.plan_path(registry, plan_id))
+        base_hash = dep_recovery.fingerprint(base)
+        self.effective_plan = base           # what the engine serves once this request's passes are done
+        served_hash = (initial_receipt.get("strata_dep_select") or {}).get("plan_hash")   # what the engine serves
+        meta = dict(triggered=bool(match), outcome="no_trigger", base_hash=base_hash, max_retries=ledger.limit,
+                    retry_mode="switch_repeat_penalty", streaming=gate is not None, attempts=[])
+        if not match:
+            prior = ledger.meta      # an earlier pass of this request recovered: its record is the request's
+            if prior is not None:
+                meta = {**prior, "drafts_offered": base_stats.get("drafts_offered"),
+                        "drafts_accepted": base_stats.get("drafts_accepted"),
+                        "expert_tiers": base_stats.get("expert_tiers")}
+            self.last = {**base_stats, "dep_recovery": meta}
+            if gate is not None:
+                for out in gate.flush_all():
+                    yield out
+                if held_stop is not None:
+                    yield held_stop
+            else:
+                yield from generated
+            return
+        if gate is not None:
+            gate.discard()          # the fragile tail the client never saw leaves with the rewind
+        meta["initial_ms"] = 1000 * (time.perf_counter() - started)
+        plan, plan_hash = base, base_hash
+        replays, retries = [], []
+        current, fire, fire_kind, applied, clean = generated, match, match_kind, False, 0
+        try:
+            while fire:
+                period, onset = fire
+                clean = onset
+                # the budget is spent, no candidate is left, or the thinking budget is spent: the loop stays (exhausted)
+                if ledger.used >= ledger.limit or dep_recovery.exhausted(plan, ledger.locked):
+                    break
+                left = self._hold_left(hold, current[:onset], parser_cls, tok or self.tok) if hold is not None else None
+                if left is not None and left <= 0:
+                    break
+                if gate is not None:
+                    gate.discard()   # the fragile tail the client never saw goes with this rewind
+                scored = onset + dep_recovery.VOTE_WINDOW
+                if scored >= len(current):
+                    raise ValueError("insufficient accepted rows for recovery replay")
+                record = dict(attempt=ledger.used + 1, detector=fire_kind, period=period, t0=onset, fire_at=len(current))
+                rewind_at = dep_recovery.rewind(current, onset, record["attempt"])
+                if gate is not None and gate.think_closed is not None:
+                    # </think> is already on the wire: a retry may never rewind into the reasoning and
+                    # emit a second one (the client cannot unsee the first)
+                    rewind_at = min(len(current), max(rewind_at, gate.think_closed))
+                record["rewind_at"] = rewind_at
+                with tempfile.TemporaryDirectory(prefix="strata-dep-recovery-", dir="/tmp") as tmp:
+                    trace_path = Path(tmp) / "routes.depr"
+                    replay_started = time.perf_counter()
+                    # One extra accepted ID becomes the verifier's final prompt token.
+                    # Every scored response token therefore traverses the router prefill tap.
+                    replay_ids = ids + current[:scored + 1]
+                    private = f" recovery_trace={trace_path} recovery_first={len(ids)} recovery_end={len(ids) + scored}"
+                    before_replay = self.last
+                    replay = self._generate(replay_ids, 1, {"strata_checkpoint": False}, cancel, private_keys=private)
+                    try:
+                        for token in replay:
+                            if token is None:
+                                yield None
+                    finally:
+                        replay.close()
+                    if cancel.is_set():
+                        return
+                    replay_stats = dict(self.last)
+                    replays.append(replay_stats)
+                    # The discarded probe may happen to be EOS.
+                    if (self.last is before_replay or replay_stats.get("generated") != 1 or replay_stats.get("reused") != 0
+                            or replay_stats.get("prompt_read") != len(replay_ids)
+                            or replay_stats.get("finish") not in {"length", "stop"}):
+                        raise EngineDied("cold DEP router replay did not complete")
+                    with trace_path.open("rb") as trace:
+                        target, nominees, victims = dep_recovery.replacement(plan, trace, len(ids), onset,
+                                                                            locked=ledger.locked)
+                    for layer, new in enumerate(nominees):
+                        ledger.locked.setdefault(layer, set()).update(new)
+                    record.update(nominees=nominees, victims=victims, replay_ms=1000 * (time.perf_counter() - replay_started))
+                    target_path = Path(tmp) / "replacement.json"
+                    target_path.write_text(json.dumps(target))
+                    target_hash = dep_recovery.fingerprint(target)
+                    if not applied and served_hash and served_hash != plan_hash:   # never swap from a foreign plan
+                        raise ValueError("the recovery base is not the plan the engine serves")
+                    try:
+                        record["switch_ms"] = self._recovery_control(
+                            f"DEP_RECOVERY_APPLY {plan_hash} {target_path}", "applied", target_hash)
+                    except EngineDied:
+                        self.close()
+                        raise
+                    applied = True
+                    ledger.used += 1
+                    plan, plan_hash = target, target_hash
+                    record["replacement_hash"] = target_hash
+                    if cancel.is_set():
+                        return
+                    # The retry keeps the request's sampler; the seed differs per attempt, and the hold is what the
+                    # thinking budget still allows after the kept prefix (none once </think> is in it).
+                    retry_sampling = {**req, "strata_checkpoint": False,
+                                      "repetition_penalty": dep_recovery.REPEAT,
+                                      "penalty_last_n": dep_recovery.REPEAT_LAST_N}
+                    retry_sampling.pop(dep_recovery.LEDGER, None)
+                    retry_sampling.pop(DEP_SELECT_KEY, None)   # the selection was the first pass's: a retry does not select again
+                    retry_sampling.pop(RECOVERY_PARSER_KEY, None)
+                    retry_sampling.pop(RECOVERY_STOP_IDS_KEY, None)
+                    if sampled:
+                        retry_sampling["seed"] = dep_recovery.retry_seed(seed, ledger.used)
+                    left = self._hold_left(hold, current[:rewind_at], parser_cls, tok or self.tok) if hold is not None else None
+                    if left is not None:
+                        retry_sampling[HOLD_KEY] = (left, hold[1])
+                    else:
+                        retry_sampling.pop(HOLD_KEY, None)
+                    prefix = current[:rewind_at]
+                    seq, tail_r = [], dep_recovery.LoopTail()
+                    r_parser, r_detok = make_tracker()
+                    for token in prefix:                    # feed the kept prefix once to restore parser & detector state
+                        seq.append(token)
+                        r_reason, r_tool = step_parser(r_parser, r_detok, token)
+                        tail_r.update(seq, reasoning=r_reason, in_tool=r_tool)
+                    if gate is not None:
+                        # The client keeps what it already saw: rebuild its parser from the emitted
+                        # tokens only, and start the retry on a fresh line if the cut left one open.
+                        g_parser, g_detok = make_tracker()
+                        gate.reset(g_parser, g_detok, model_base=len(prefix))
+                        if tok_obj is not None:
+                            for out in gate.separator(tok_obj):
+                                yield out
+                    started = time.perf_counter()
+                    before_retry = self.last
+                    next_fire, next_kind = None, None
+                    held_stop = None
+                    retry = self._generate(ids + prefix, max_new - len(prefix), retry_sampling, cancel,
+                                           private_keys=" recovery_retry=1")
+                    try:
+                        for token in retry:
+                            if token is None:
+                                yield None
+                                continue
+                            seq.append(token)
+                            if gate is not None and token in stop_ids:
+                                held_stop = token
+                                break
+                            r_reason, r_tool = step_parser(r_parser, r_detok, token)
+                            next_fire = tail_r.update(seq, reasoning=r_reason, in_tool=r_tool)
+                            if gate is not None:
+                                for out in gate.feed(token):
+                                    yield out
+                            if next_fire:
+                                next_kind = tail_r.last_kind
+                                break
+                    finally:
+                        retry.close()
+                    if not cancel.is_set() and self.last is before_retry:
+                        raise EngineDied("DEP recovery did not receive the retry decode receipt")
+                    retry_stats = dict(self.last)
+                    retries.append(retry_stats)
+                    record.update(retry_ms=1000 * (time.perf_counter() - started), retry=retry_stats)
+                    if cancel.is_set():
+                        return
+                    if retry_stats.get("reused") != 0 or retry_stats.get("prompt_read") != len(ids) + len(prefix):
+                        raise EngineDied("DEP recovery retry did not re-prefill the retained prefix")
+                    ledger.records.append(record)
+                    current = seq
+                    fire, fire_kind = next_fire, next_kind
+        finally:
+            if applied:
+                try:
+                    meta["restore_ms"] = self._recovery_control("DEP_RECOVERY_RESTORE", "restored", base_hash)
+                except (ValueError, EngineDied):
+                    self.close()
+                    raise EngineDied("DEP recovery failed to restore the request's original plan") from None
+        wrapped = False
+        if fire and not cancel.is_set() and max_new > 0 and hold is not None:
+            # The loop outlived the retries but the request still has room: close the thinking the way the budget does
+            # and let the plan answer, so a caller that left room gets an answer instead of an empty content.  Only a
+            # thinking pass is closed this way - it is the leg that carries a budget, so its hold is set - and the cut
+            # is read out of that leg's own tokens: a leg that never thought, or one that closed its thinking before
+            # the loop, must not be given a </think> of ours.
+            parser, detok = parser_cls(thinking=True), Detokenizer(tok or self.tok)
+            cut = 0
+            for token in current[:clean]:
+                parser.feed(detok.push(token))
+                cut += 1
+            # not inside a tag or a half character: no clean cut means no wrap at all
+            cut = dep_recovery.clean_cut(tok or self.tok, current, cut) if parser.state in ("reasoning", "rcall") else None
+            if cut is not None and detok.pending():   # a character is split across the cut's last tokens
+                cut = dep_recovery.clean_cut(tok or self.tok, current, cut - 1)
+            if cut is not None and gate is not None and gate.think_closed is not None:
+                cut = None                    # </think> was already emitted: never emit a second wrap-up
+            if cut is not None:
+                kept = current[:cut]
+                extra = (tok or self.tok).encode(REASONING_WRAP_UP, parse_special=True)
+                room = min(dep_recovery.WRAP_ROOM, max_new - len(kept) - len(extra))  # the wrap tokens are charged first
+                if room > 0:
+                    wrap_ids = ids + kept + extra    # the request's own prompt, the kept reply, then the closing text
+                    wrap_sampling = {**req, "strata_checkpoint": False, "repetition_penalty": dep_recovery.REPEAT,
+                                     "penalty_last_n": dep_recovery.REPEAT_LAST_N}
+                    for key in (dep_recovery.FIELD, dep_recovery.LEDGER, DEP_SELECT_KEY, PROBE_KEY, HOLD_KEY,
+                                RECOVERY_PARSER_KEY, RECOVERY_STOP_IDS_KEY):
+                        wrap_sampling.pop(key, None)
+                    if sampled:
+                        wrap_sampling["seed"] = dep_recovery.retry_seed(seed, ledger.used + 1)
+                    answer_tokens = []
+                    tail_w = dep_recovery.LoopTail()     # empty: only what the answer pass writes is watched
+                    w_parser, w_detok = make_tracker()
+                    if w_parser is not None:
+                        for token in kept + extra:
+                            w_parser.feed(w_detok.push(token))
+                    if gate is not None:
+                        # kept was already streamed: rebuild gate state from emitted tokens, then stream wrap-up + answer
+                        g_parser, g_detok = make_tracker()
+                        gate.reset(g_parser, g_detok, model_base=len(kept))
+                        for token in extra:
+                            for out in gate.feed(token):
+                                yield out
+                    before_wrap = self.last
+                    answer_looped = False
+                    held_stop = None
+                    try:
+                        answer = self._generate(wrap_ids, room, wrap_sampling, cancel)
+                        try:
+                            for token in answer:
+                                if token is None:
+                                    yield None
+                                    continue
+                                answer_tokens.append(token)
+                                if gate is not None and token in stop_ids:
+                                    held_stop = token
+                                    break
+                                _, w_tool = step_parser(w_parser, w_detok, token)
+                                if tail_w.update(answer_tokens, reasoning=False, in_tool=w_tool):
+                                    answer_looped = True
+                                    break                    # this pass loops too: the answer stops here
+                                if gate is not None:
+                                    for out in gate.feed(token):
+                                        yield out
+                        finally:
+                            answer.close()
+                        if gate is not None:
+                            if answer_looped:
+                                gate.discard()
+                            else:
+                                for out in gate.flush_all():
+                                    yield out
+                        if self.last is not before_wrap:
+                            retries.append(dict(self.last))
+                        # the leg's reply as the client sees it: the kept thinking, the closing text (the outer parser
+                        # needs its </think> to leave reasoning) and then the answer - yielded once, at the end
+                        current = kept + extra + answer_tokens
+                        wrapped = True
+                        meta["wrap_at"] = len(kept)
+                    except (EngineDied, ValueError) as e:
+                        print(f"[strata] DEP recovery wrap-up failed: {type(e).__name__}: {e}", flush=True)
+        if cancel.is_set():
+            return
+        attempts = list(ledger.records)
+        first = attempts[0] if attempts else {}
+        last_leg = retries[-1] if retries else base_stats
+        meta.update(attempts=attempts, outcome="exhausted" if fire else "regenerated", wrapped=wrapped,
+                    initial=base_stats,
+                    replay=replays[-1] if replays else None, retry=last_leg, retries_used=len(retries),
+                    budget_used=ledger.used, budget_limit=ledger.limit)
+        ledger.meta = meta      # the request's record: a later pass (the answer after the wrap) reuses it
+        legs = [base_stats, *replays, *retries]
+        combined = {key: sum(stats.get(key) or 0 for stats in legs)
+                    for key in ("decode_ms", "drafts_offered", "drafts_accepted", "hits", "lookups",
+                                "ram_blobs", "file_blobs", "file_mb", "offloaded")}
+        reused, read = base_stats["reused"], base_stats["prompt_read"]
+        self.reused = reused
+        self.last = {**last_leg, "prompt_tokens": len(ids), "prompt_read": read, "reused": reused,
+                     "generated": len(current), "prompt_ms": base_stats["prompt_ms"], **combined, "dep_recovery": meta,
+                     "prefix_reuse": {"reused_tokens": reused, "newly_prefilled_tokens": read, "invalidated": True,
+                                      "invalidation_reason": "recovery", "start_invalidation_reason":
+                                          base_stats.get("prefix_reuse", {}).get("invalidation_reason")}}
+        tier_legs = [stats.get("expert_tiers") for stats in legs]
+        if all(tier_legs):
+            self.last["expert_tiers"] = {**tier_legs[0], **{
+                key: sum(leg[key] for leg in tier_legs)
+                for key in ("gpu_hits", "gpu_lookups", "ram_blobs", "file_blobs", "file_bytes", "denied_file_blobs")
+            }}
+        if gate is not None:
+            for out in gate.flush_all():      # an unclosed fence or call at the end is flushed as it is
+                yield out
+            if held_stop is not None:
+                yield held_stop
+        else:
+            yield from current
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False,
+                 parser_cls=OutputParser, tok=None):
+        if sampling and sampling.get(dep_recovery.FIELD) is True:
+            if embeddings or prefill_only or self.batch:
+                raise ValueError("frozen recovery requires serial text decode")
+            try:
+                yield from self._generate_recovery(ids, max_new, sampling, cancel, parser_cls, tok)
+            except ValueError as e:                      # the reason goes to the server log; the request still fails
+                print(f"[strata] DEP recovery stopped: {type(e).__name__}: {e}", flush=True)
+                raise
+        else:
+            yield from self._generate(ids, max_new, sampling, cancel, embeddings, prefill_only)
+
+    def _generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, *,
+                  private_keys="", selection_probe=False, admission=""):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
@@ -2675,6 +3340,17 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
+        sampling = sampling or {}
+        online = self.dep_select_enabled and FROZEN_PLAN_FIELD not in sampling
+        select = online and sampling.get(DEP_SELECT_KEY) is True and not embeddings and not prefill_only
+        selection_required = select
+        plan = resolve_frozen_plan(self, sampling) if not (private_keys or online) else None
+        if private_keys:
+            sampling = {k: v for k, v in (sampling or {}).items() if k != FROZEN_PLAN_FIELD}
+        if plan is not None:
+            if prefill_only:
+                raise ValueError(f"{FROZEN_PLAN_FIELD}: unavailable for split prefill")
+            sampling = {**(sampling or {}), FROZEN_PLAN_FIELD: plan}
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
@@ -2689,17 +3365,44 @@ class StrataEngine:
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{private_keys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        try:
-            self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            self.proc.stdin.flush()
-        except (OSError, EngineDied):                    # the pipe is gone: the engine died (not the client)
-            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+        wire_ids = ",".join(str(int(t)) for t in ids)
+        if selection_probe:
+            head = f"DEP_SELECT_PROBE sel={admission}"
+        self._send(f"{head}{' dep_select=1' if select else ''} {wire_ids}")
         done = False
+        tier_receipt, active_plan, selection = None, None, None
+
+        def receipt(line):
+            nonlocal tier_receipt, active_plan, selection
+            if line.startswith("TIER "):
+                tier_receipt = {k: int(v) for k, v in (kv.split("=", 1) for kv in line.split()[1:])}
+            elif line.startswith("DEP_ACTIVE "):
+                _, plan_hash, ms = line.split()
+                active_plan = {"plan_hash": None if plan_hash == "none" else plan_hash, "switch_ms": float(ms)}
+            elif line.startswith("DEP_SELECT "):
+                selection = json.loads(line.removeprefix("DEP_SELECT "))
+                # a selection switched the engine onto a plan (recovery or not): keep it, so a later "kept" request
+                # - which writes no file of its own - knows which plan the engine is really serving
+                path = getattr(self, "effective_plan_path", None)
+                if selection.get("triggered") and selection.get("status") in ("selected", "same_hash") and path:
+                    try:
+                        self.effective_plan = dep_recovery.read_base(Path(path))
+                    except (OSError, ValueError, KeyError):
+                        pass
+            elif line.startswith("DEP_SELECT_PLAN "):   # the effective (online-selected) plan: the DEP recovery base
+                self.effective_plan_path = line.removeprefix("DEP_SELECT_PLAN ").strip()
+
+        def attach():
+            self._attach_expert_tiers(tier_receipt, active_plan)
+            if selection is not None:
+                self.last["strata_dep_select"] = selection
+                if selection["triggered"] and "expert_tiers" in self.last:
+                    self.last["expert_tiers"]["switch_ms"] = selection["switch_ms"]
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
@@ -2748,6 +3451,8 @@ class StrataEngine:
                     allow = silence
                     if cancel.is_set():
                         return
+                    if selection_required and selection is None:
+                        raise EngineDied("online DEP generation started without a selection receipt")
                     t = int(line[2:])
                     if want_lp:
                         # the engine writes the token and its `LP` line in one flush, so the line is
@@ -2778,14 +3483,58 @@ class StrataEngine:
                         read_to = self.reused = int(line.split()[1])
                     except (IndexError, ValueError):
                         pass
+                elif line.startswith(("TIER ", "DEP_ACTIVE ", "DEP_SELECT ", "DEP_SELECT_PLAN ")):
+                    receipt(line)
+                elif line.startswith("DEP_SELECT_NEEDED "):
+                    done = True  # admission ended without DONE; the next leg owns its own drain
+                    try:
+                        window, admission = int(line.split()[1]), line.split()[2]
+                    except (ValueError, IndexError):
+                        window, admission = 0, ""
+                    if not select or not 0 < window <= min(4096, len(ids)):
+                        raise EngineDied("unexpected online DEP probe admission")
+                    if cancel.is_set():
+                        return
+                    plan_probe = (sampling or {}).get(PROBE_KEY) if isinstance(sampling, dict) else None
+                    probe_ids = plan_probe.ids(window) if plan_probe is not None else None
+                    if not probe_ids or len(probe_ids) > window:   # no messages, or one that will not fit: the tail
+                        probe_ids = ids[-window:]
+                    probe = self._generate(probe_ids, 1, {"strata_checkpoint": False}, cancel,
+                                           selection_probe=True, admission=admission)
+                    try:
+                        for token in probe:
+                            if token is None:
+                                self.progress = None  # private suffix progress is only a keepalive
+                                yield None
+                    finally:
+                        probe.close()
+                    if cancel.is_set():
+                        return
+                    selection = self.last.get("strata_dep_select")
+                    if (not selection or not selection["triggered"] or selection["window_tokens"] != len(probe_ids)
+                            or selection["prompt_tokens"] != len(ids)):
+                        raise EngineDied("missing or mismatched online DEP probe receipt")
+                    self.progress, self.progress_ms, self.reused = None, 0, 0
+                    self.prefill_tok_s_mean = None
+                    self.lp_lines = LPLines(cancel)
+                    heard = beat = time.monotonic()
+                    read_to = 0
+                    select = False
+                    self._send(f"{head} sel={admission} {wire_ids}")   # the echo names the receipt that was spent
+                    done = False
                 elif line.startswith("DONE"):
-                    self._parse_done(line)
                     done = True
-                    if self.last.get("finish") == "nonfinite":   # #879
+                    if selection_required and selection is None:
+                        raise EngineDied("online DEP generation finished without a selection receipt")
+                    self._parse_done(line)
+                    attach()
+                    if self.last.get("finish") == "nonfinite" and not (selection_probe and selection):   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     return
                 elif line.startswith("ERR"):
                     done = True
+                    if line.startswith("ERR online DEP switch poisoned"):
+                        raise EngineDied(line[4:].strip())
                     self._raise_if_fatal_gpu(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
@@ -2819,8 +3568,11 @@ class StrataEngine:
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
                         break
+                    if line.startswith(("TIER ", "DEP_ACTIVE ", "DEP_SELECT ", "DEP_SELECT_PLAN ")):
+                        receipt(line)
                     if line.startswith("DONE"):
                         self._parse_done(line)
+                        attach()
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
@@ -4695,6 +5447,17 @@ class Detokenizer:
         self.tok, self.ids, self.sent = tok, [], 0
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
 
+    def clone(self):
+        """Shallow-copy mutable state while sharing the immutable tokenizer (avoids copying the 248K vocab)."""
+        out = Detokenizer.__new__(Detokenizer)
+        out.tok, out.ids, out.sent = self.tok, list(self.ids), self.sent
+        if self.inc is not None:
+            out.inc = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            out.inc.setstate(self.inc.getstate())
+        else:
+            out.inc = None
+        return out
+
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
         if self.inc is not None:
@@ -4718,6 +5481,229 @@ OPENAI_MAX_STOP = 4                                  # OpenAI's limit on `stop`
 #: What a request may ask for that the all-cards split engine cannot do (its GEN parser has no such keys): answered with a 400 before anything is sent, not with an error in
 #: the middle of a reply. logit_bias is refused the same way by logit_bias.validate_request (the split engine does not report logit_bias=1).
 SPLIT_REFUSED_FEATURES = ("logprobs", "logit_bias")
+
+
+FROZEN_PLAN_FIELD = "strata_frozen_plan"
+
+
+def checked_frozen_plan_id(value) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", value):
+        raise ValueError(f"{FROZEN_PLAN_FIELD}: expected a registered plan ID")
+    return value
+
+
+def resolve_frozen_plan(engine, req: dict) -> str | None:
+    """Choose a registry ID for this request. An omitted field always uses the startup default."""
+    explicit = FROZEN_PLAN_FIELD in req
+    info = getattr(engine, "info", {})
+    default = info.get("dep_plan_default")
+    if not explicit and default is None:
+        return None
+    if not isinstance(default, str):
+        raise ValueError(f"{FROZEN_PLAN_FIELD}: this engine has no plan registry")
+    plan = checked_frozen_plan_id(req[FROZEN_PLAN_FIELD] if explicit else default)
+    if plan not in str(info.get("dep_plan_ids", "")).split(","):
+        raise ValueError(f"{FROZEN_PLAN_FIELD}: unknown plan ID")
+    return plan
+
+
+def dep_recover_request(svc, req: dict, *, force=None, validator=None) -> tuple[bool, dict]:
+    """The request's recovery flag, and the request with it set.
+
+    An explicit ``strata_frozen_recover`` always wins (and an incompatible option is a 400).  When
+    the field is omitted and the server was started with ``--dep-recover-default``, an eligible
+    text request is recovered too; an ineligible one is silently left alone, because the client
+    never asked."""
+    explicit = dep_recovery.FIELD in req
+    recover = req.get(dep_recovery.FIELD, False)
+    if type(recover) is not bool:
+        raise ValueError(f"{dep_recovery.FIELD} must be a boolean")
+    engine = svc.engine
+    if not explicit and getattr(svc, "dep_recover_default", False) and (
+            str(getattr(engine, "info", {}).get("dep_recovery")) == "1"
+            and not force and validator is None and not req.get("strata_mcp")
+            and not req.get("stop") and not req.get("stop_sequences")
+            and top_logprobs(req) is None
+            and not any(req.get(k) for k in ("logit_bias", "strata_tune", "strata_prefix"))
+            and not getattr(getattr(svc, "embeddings", None), "path", None)
+            and (resolve_frozen_plan(engine, req) is not None or getattr(engine, "dep_select_enabled", False))):
+        recover = True
+        req = {**req, dep_recovery.FIELD: True}
+    if recover and (str(getattr(engine, "info", {}).get("dep_recovery")) != "1"
+                    or force or validator is not None or req.get("strata_mcp")
+                    or req.get("stop") or req.get("stop_sequences")):
+        raise ValueError("frozen recovery requires a text chat request without stop, "
+                         "response_format, MCP or a forced tool_choice")
+    if recover and resolve_frozen_plan(engine, req) is None and not getattr(engine, "dep_select_enabled", False):
+        raise ValueError("frozen recovery needs a registered plan or a selected plan")
+    return recover, req
+
+
+DYNAMIC_POOL_PRESETS = {
+    "50%": ("bench/dep/assets/reap_k256_c128.json", "bench/dep/assets/core_order.json", 14000),
+    "50": ("bench/dep/assets/reap_k256_c128.json", "bench/dep/assets/core_order.json", 14000),
+    "37.5%": ("bench/dep/assets/reap_k192.json", "bench/dep/assets/core_order.json", 10000),
+    "37.5": ("bench/dep/assets/reap_k192.json", "bench/dep/assets/core_order.json", 10000),
+}
+_PLAN_ENGINE_KEYS = ("format", "n_layer", "n_expert", "n_expert_used", "model",
+                     "topk_mode", "gate_scale_mode", "active_top_k_max", "layers")
+
+
+def _flag_value(args: list, flag: str) -> str | None:
+    for i, tok in enumerate(args):
+        if tok == flag and i + 1 < len(args):
+            return str(args[i + 1])
+    return None
+
+
+def apply_dynamic_pool_config(cfg: dict, spec: str, *, config_path: str | Path | None = None,
+                              order_override: str | None = None, window_override: int | None = None,
+                              reuse_below_override: float | None = None,
+                              stage_dir: str | Path | None = None) -> tuple[dict, Path]:
+    """Expand high-level ``--dynamic-pool <50%|37.5%|plan.json>`` into the full runtime expert pool stack:
+    frozen-pool residency, prompt-conditioned selection, and bounded loop recovery (plus default recovery opt-in).
+    Stages a clean engine-ready copy of the plan JSON with ``model`` matched to ``--native`` GGUF basename."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("--dynamic-pool / dynamic_pool expects '50%', '37.5%', or a plan JSON path")
+    raw_spec = spec.strip()
+    args = list(cfg.get("args") or [])
+    if "--frozen-pool-plan" in args:
+        raise ValueError("--dynamic-pool conflicts with an explicit --frozen-pool-plan in engine args")
+    key = raw_spec.lower()
+    preset = DYNAMIC_POOL_PRESETS.get(key)
+    default_cache = None
+    if preset is not None:
+        plan_rel, order_rel, default_cache = preset
+        src_plan = ROOT / plan_rel
+        default_order = ROOT / order_rel
+    else:
+        cand = Path(raw_spec)
+        if not cand.is_absolute() and not cand.exists() and config_path:
+            alt = Path(config_path).resolve().parent / cand
+            if alt.exists():
+                cand = alt
+        src_plan = cand
+        sibling_order = src_plan.parent / "core_order.json"
+        default_order = sibling_order if sibling_order.is_file() else (ROOT / "bench/dep/assets/core_order.json")
+    if not src_plan.is_file():
+        raise ValueError(f"--dynamic-pool plan file not found: {src_plan}")
+    order_path = Path(order_override) if order_override else default_order
+    if not order_path.is_file():
+        raise ValueError(f"--dynamic-pool teacher order file not found: {order_path}")
+
+    plan = json.loads(src_plan.read_text(encoding="utf-8"))
+    if not isinstance(plan, dict) or not isinstance(plan.get("layers"), list):
+        raise ValueError(f"invalid dynamic pool plan JSON: {src_plan}")
+    staged = {k: plan[k] for k in _PLAN_ENGINE_KEYS if k in plan}
+    native_gguf = _flag_value(args, "--native")
+    if native_gguf:
+        staged["model"] = Path(native_gguf).name
+    cleaned_layers = []
+    for layer in staged["layers"]:
+        row = dict(layer)
+        allowed = row.get("allowed_experts") or []
+        core = row.get("core_experts") or []
+        if not core or len(core) >= len(allowed):
+            row["core_experts"] = list(allowed[:len(allowed) // 2])
+        cleaned_layers.append(row)
+    staged["layers"] = cleaned_layers
+
+    if stage_dir is None:
+        out_dir = Path(tempfile.mkdtemp(prefix="strata-dynamic-pool-"))
+    else:
+        out_dir = Path(stage_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+    staged_plan = out_dir / src_plan.name
+    staged_plan.write_text(json.dumps(staged), encoding="utf-8")
+
+    # Apply preset expert-cache when the config left it unset or "auto".
+    if default_cache is not None:
+        cache_val = _flag_value(args, "--expert-cache")
+        if cache_val is None:
+            args += ["--expert-cache", str(default_cache)]
+        elif cache_val.lower() == "auto":
+            idx = args.index("--expert-cache")
+            args[idx + 1] = str(default_cache)
+
+    if "--resident-budget-gib" not in args:
+        args += ["--resident-budget-gib", "45"]
+    if "--frozen-resident-ram" not in args and "--frozen-resident" not in args:
+        args += ["--frozen-resident-ram"]
+    args += ["--frozen-pool-plan", str(staged_plan), "--frozen-plan-dir", str(out_dir)]
+    if "--dep-select" not in args:
+        args += ["--dep-select"]
+    if "--dep-select-window" not in args and window_override is None:
+        args += ["--dep-select-window", "4096"]
+    if "--dep-select-reuse-below" not in args and reuse_below_override is None:
+        args += ["--dep-select-reuse-below", "0.5"]
+    if "--dep-select-order" not in args and order_override is None:
+        args += ["--dep-select-order", str(order_path)]
+    if "--dep-recover" not in args:
+        args += ["--dep-recover"]
+    if "--dep-recover-max" not in args:
+        args += ["--dep-recover-max", "3"]
+
+    out_cfg = {**cfg, "args": args}
+    if "dep_recover_default" not in out_cfg:
+        out_cfg["dep_recover_default"] = True
+    return out_cfg, out_dir
+
+
+class DepProbe:
+    """A selecting request's probe prompt: rendered when the engine names the window it asks for, once per request."""
+
+    def __init__(self, svc, messages, tools, kwargs):
+        self.svc, self.messages, self.tools, self.kwargs = svc, messages, tools, kwargs
+        self.by_window = {}
+
+    def ids(self, window):
+        if window not in self.by_window:
+            self.by_window[window] = self.svc._dep_probe_ids(self.messages, self.tools, self.kwargs, window)
+        return self.by_window[window]
+
+
+def dep_select_chat_request(engine, req, *, has_embeddings, audit):
+    if not isinstance(engine, StrataEngine):
+        audit["reason"] = "unsupported_engine"
+    elif not engine.dep_select_enabled:
+        if "--dep-select" in engine.spawn[1]:
+            audit["reason"] = "capability_missing"
+            raise EngineDied("online DEP was configured but the engine did not advertise dep_select=1 at READY")
+        audit["reason"] = "disabled"
+    elif FROZEN_PLAN_FIELD in req:
+        audit["reason"] = "manual_plan"
+    elif has_embeddings:
+        audit["reason"] = "image_request"
+    else:
+        audit["reason"] = "request_incomplete"
+        return {**req, DEP_SELECT_KEY: True}
+    return req
+
+
+@contextlib.contextmanager
+def dep_select_chat_log(stream):
+    audit = dict(outcome="skipped", reason="request_not_admitted", stream=bool(stream))
+    try:
+        yield audit
+    except Exception as e:
+        audit["error"] = type(e).__name__
+        raise
+    finally:
+        print("[strata] dep-select " + json.dumps(audit, separators=(",", ":")), flush=True)
+
+
+def observe_dep_select(chunks, audit):
+    try:
+        for chunk in chunks:
+            if chunk is not None and "strata_dep_select" in chunk:
+                r = chunk["strata_dep_select"]
+                status = r["status"]
+                audit.update(outcome="selected" if status == "selected" else "kept",
+                             reason={"selected": r["reason"], "kept": "reuse_threshold_met"}.get(status, status),
+                             trigger=r["reason"], reused_before=r["reused_before"], plan_hash=r["plan_hash"])
+            yield chunk
+    finally:
+        chunks.close()
 
 
 def refuse_for_split(engine, req: dict) -> None:
@@ -4957,6 +5943,7 @@ class Service:
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
+        self.dep_recover_default = False                # --dep-recover-default: recover eligible requests that omit the field
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -5908,6 +6895,11 @@ class Service:
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
 
+    def _dep_probe_ids(self, messages, tools, kwargs, window):
+        """The DEP probe's prompt: see dep_probe_ids."""
+        return dep_probe_ids(self.tok, lambda msgs: self.encode_prompt(msgs, tools, kwargs, store=False),
+                             messages, window)
+
     @contextlib.contextmanager
     def _turn(self, cancel=None):
         """The engine's single turn (self.fifo) for an image encode.  #1999: a client that leaves while this request
@@ -6226,29 +7218,17 @@ class Service:
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
+        select_first = (sampling or {}).get(DEP_SELECT_KEY) is True
+        if select_first:
+            sampling = {k: v for k, v in sampling.items() if k is not DEP_SELECT_KEY}
         defaults = {**model_card_sampling(self.model_arch, thinking), **self.sampling_defaults, **self.shared}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
-        # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
-        budget = self.reasoning_budget(sampling) if thinking else None
-        if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
-            # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
-            # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
-            # the cut-off in the middle of the thinking and NO answer.  So thinking is closed early enough to leave
-            # the answer its quarter of the cap (the budget's wrap-up: a short closing sentence, </think>, the answer).
-            # A request with a budget of its own, or max_tokens below ANSWER_ROOM_MIN_CAP, is left as it was.
-            budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
-            if max_new <= 32768: print(f"[strata] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
-                  "(\"answer_room\": false in the config turns this off)", flush=True)
-        if budget and max_new and max_new > 0:
-            # #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking, so
-            # it has no answer.  Close the thinking early enough to leave room for one.
-            reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
-            if budget > max_new - reserve:
-                print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
-                      f"the answer (budget {budget})", flush=True)
-                budget = max(1, max_new - reserve)
+        if sampling and sampling.get(dep_recovery.FIELD) is True and dep_recovery.LEDGER not in sampling:
+            sampling = {**sampling, dep_recovery.LEDGER: dep_recovery.Ledger(),   # one recovery budget per request
+                        BASE_KEY: {}}                                            # and one base plan, read once
+        budget = thinking_budget(self, thinking, max_new, sampling)
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
@@ -6414,8 +7394,18 @@ class Service:
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
-                        gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                        if select_first:
+                            pass_sampling = {**(pass_sampling or {}), DEP_SELECT_KEY: True}
+                            select_first = False
+                        if pass_sampling and pass_sampling.get(dep_recovery.FIELD) is True:
+                            import copy
+                            pass_sampling = {**pass_sampling, RECOVERY_PARSER_KEY: (
+                                copy.deepcopy(parser), detok.clone(),
+                            ), RECOVERY_STOP_IDS_KEY: self.stop_ids}
+                        gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb,
+                                                   parser_cls=self.parser_cls, tok=self.tok) if emb \
+                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel,
+                                                      parser_cls=self.parser_cls, tok=self.tok)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
@@ -6791,6 +7781,17 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
+        # A continuation can reuse reasoning generated during this request.
+        # Its native receipt belongs to that longer prompt, not the API input.
+        if segments and "prefix_reuse" in segments[0]:
+            done["strata_prefix_reuse"] = segments[0]["prefix_reuse"]
+        for segment in segments:
+            if "dep_recovery" in segment:
+                done["dep_recovery"] = segment["dep_recovery"]
+            if "strata_dep_select" in segment:
+                done["strata_dep_select"] = segment["strata_dep_select"]
+            if "expert_tiers" in segment:
+                done["strata_tiers"] = segment["expert_tiers"]
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         if rejected:
@@ -6928,6 +7929,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     could not reach the model before the client's)."""
     max_rounds = int(hub.settings["max_rounds"])
     total, rounds, done = 0, 0, None
+    dep_selection = None
     finalizing = False
     messages = list(messages)
     while True:
@@ -6935,6 +7937,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True):
             if kind == "done":
                 done = x
+                if "strata_dep_select" in x:
+                    dep_selection = x["strata_dep_select"]
                 continue
             if kind == "event":
                 ev: Event = x
@@ -6951,6 +7955,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 elif ev.kind == "reasoning":
                     reasoning.append(ev.text)
             yield kind, x
+        if (sampling or {}).get(DEP_SELECT_KEY) is True:
+            sampling = {k: v for k, v in sampling.items() if k is not DEP_SELECT_KEY}
         total += done["completion_tokens"]
         run_them = calls and not own_calls and not finalizing and done["finish"] == "stop" and not cancel.is_set()
         if not run_them:
@@ -7014,6 +8020,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
+    if dep_selection is not None:
+        done = {**done, "strata_dep_select": dep_selection}
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 
@@ -7250,6 +8258,14 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                              "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+            if "dep_recovery" in x:
+                last["dep_recovery"] = x["dep_recovery"]
+            if "strata_dep_select" in x:
+                last["strata_dep_select"] = x["strata_dep_select"]
+            if "strata_tiers" in x:
+                last["strata_tiers"] = x["strata_tiers"]
+            if "strata_prefix_reuse" in x:
+                last["strata_prefix_reuse"] = x["strata_prefix_reuse"]
             if x.get("rejected_tool_calls"):
                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
             yield last
@@ -7315,6 +8331,14 @@ def openai_collect(chunks) -> dict:
             {"reasoning_content": lps["reasoning_content"]} if lps.get("reasoning_content") else {})}
     if last.get("timings"):
         out["timings"] = last["timings"]
+    if "dep_recovery" in last:
+        out["dep_recovery"] = last["dep_recovery"]
+    if "strata_dep_select" in last:
+        out["strata_dep_select"] = last["strata_dep_select"]
+    if "strata_tiers" in last:
+        out["strata_tiers"] = last["strata_tiers"]
+    if "strata_prefix_reuse" in last:
+        out["strata_prefix_reuse"] = last["strata_prefix_reuse"]
     if last.get("strata_rejected_tool_calls"):
         out["strata_rejected_tool_calls"] = last["strata_rejected_tool_calls"]
     return out
@@ -8639,6 +9663,10 @@ def make_handler(svc: Service):
                 items.close()
 
         def _openai(self, req):
+            with dep_select_chat_log(req.get("stream")) as audit:
+                return self._openai_chat(req, audit)
+
+        def _openai_chat(self, req, audit):
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
@@ -8651,6 +9679,8 @@ def make_handler(svc: Service):
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
             svc.load()
+            resolve_frozen_plan(svc.engine, req)
+            recover, req = dep_recover_request(svc, req, force=force, validator=validator)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
             # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
@@ -8691,9 +9721,16 @@ def make_handler(svc: Service):
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+            audit["prompt_tokens"] = len(ids)
+            req = dep_select_chat_request(svc.engine, req, has_embeddings=bool(getattr(svc.embeddings, "path", None)),
+                                          audit=audit)
+            if req.get(DEP_SELECT_KEY) is True:
+                # built where a selection is decided, from the normalized messages: every API that selects gets it
+                req = {**req, PROBE_KEY: DepProbe(svc, messages, tools, kw)}
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+            chunks = observe_dep_select(chunks, audit)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
@@ -8709,22 +9746,28 @@ def make_handler(svc: Service):
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
             except OSError:
+                if audit["reason"] == "request_incomplete":
+                    audit["reason"] = "client_disconnected"
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
                 chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
+                audit["error"] = type(e).__name__
                 err = {"error": {"type": "server_error", "message": died_note(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except QueueWaitExpired as e:
+                audit["error"] = type(e).__name__
                 err = {"error": {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except StructuredOutputError as e:
+                audit["error"] = type(e).__name__
                 err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started: the
+                audit["error"] = type(e).__name__
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
@@ -8875,6 +9918,10 @@ def make_handler(svc: Service):
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
+            try:
+                resolve_frozen_plan(svc.engine, req)
+            except ValueError as e:
+                raise ResponsesError(str(e), FROZEN_PLAN_FIELD) from None
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
@@ -8914,6 +9961,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
+            resolve_frozen_plan(svc.engine, req)
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
@@ -9974,6 +11022,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in graceful drain deadline in seconds (0..300) before owned requests are cancelled")
     ap.add_argument("--parallel", type=int, default=None,
                     help="request this many simultaneous engine slots without changing the saved config")
+    ap.add_argument("--dynamic-pool", default=None, metavar="50%|37.5%|PLAN_JSON",
+                    help="enable the full Dynamic Expert Pool stack (resident frozen-pool plan + prompt-conditioned "
+                         "selection + hybrid streaming loop recovery); accepts '50%%', '37.5%%', or a plan JSON path "
+                         "(also \"dynamic_pool\" in the config)")
+    ap.add_argument("--dep-select", action="store_true", help="select a resident DEP plan on cold text chat requests")
+    ap.add_argument("--dep-recover-default", action="store_true",
+                    help="enable frozen-plan recovery for eligible text chat requests that do not send "
+                         "strata_frozen_recover (also \"dep_recover_default\": true in the config)")
+    ap.add_argument("--dep-select-window", type=int, help="cold DEP suffix window in tokens (default 256)")
+    ap.add_argument("--dep-select-reuse-below", type=float, help="minimum reuse ratio to keep the plan (default 0.5)")
+    ap.add_argument("--dep-select-order", help="Amendment 6 teacher order file for the protected core")
     ap.add_argument("--batch-groups", default=None,
                     help="pipeline groups: auto or a positive integer, without changing the saved config")
     ap.add_argument("--max-queue", type=int, default=None,
@@ -10066,6 +11125,31 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         return 2
     if a.config and a.engine == "strata":
         cfg = apply_saved_tuning(cfg)
+    dynamic_pool_spec = a.dynamic_pool if a.dynamic_pool is not None else cfg.get("dynamic_pool")
+    dynamic_pool_stage = None
+    if dynamic_pool_spec is not None:
+        if a.engine != "strata" or not a.config:
+            ap.error("--dynamic-pool requires --engine strata with --config")
+        try:
+            cfg, dynamic_pool_stage = apply_dynamic_pool_config(
+                cfg, dynamic_pool_spec, config_path=a.config,
+                order_override=a.dep_select_order,
+                window_override=a.dep_select_window,
+                reuse_below_override=a.dep_select_reuse_below,
+            )
+            import atexit
+            atexit.register(shutil.rmtree, dynamic_pool_stage, True)
+        except ValueError as e:
+            ap.error(str(e))
+    dep_flags = ["--dep-select"] if a.dep_select else []
+    for key in ("window", "reuse_below", "order"):
+        value = getattr(a, "dep_select_" + key)
+        if value is not None:
+            dep_flags += ["--dep-select-" + key.replace("_", "-"), str(value)]
+    if dep_flags:
+        if a.engine != "strata" or not a.config:
+            ap.error("online DEP options require a Strata engine config")
+        cfg["args"] = [*cfg["args"], *dep_flags]
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
     if a.owner_fd is not None:
@@ -10298,6 +11382,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
     svc.answer_room = cfg.get("answer_room") is not False
+    if "dep_recover_default" in cfg and type(cfg["dep_recover_default"]) is not bool:
+        raise SystemExit("[strata] config \"dep_recover_default\" must be true or false")
+    svc.dep_recover_default = bool(a.dep_recover_default) or cfg.get("dep_recover_default") is True
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))

@@ -191,6 +191,25 @@ void full_session(int fmt, int mode, int experts) {
               x.checkpoints.size()==y.checkpoints.size() && equal(x.kv[0],y.kv[0]) && equal(x.kv.back(),y.kv.back()),
               "streamed file equals captured file");
         check(slurp(p1)==slurp(p2),"streamed file is byte-identical to the captured file");
+        if (fmt == kKvF16 && mode == 0) {
+            // An undrafted session has only the authoritative main-layer pools.
+            SavedConversation main_only;
+            check(conversation_snapshot_sources(meta,sources,view,ss,g,nullptr,err),"disk-save without a draft");
+            check(sources.size()==1 && b.kv.size()==2,"one source without draft, two with a draft");
+            SessionReadLimits limits;
+            check(conversation_session_read_limits(limits,ss,g,nullptr,ids.size(),checkpoints.size(),err) &&
+                  limits.max_kv_layers==1,"read limits without a draft");
+            check(!session_file_read(p1,id,main_only,n1,err,limits),"draft K/V rejected by main-only read limits");
+            check(session_file_write(p1,meta,sources,id,n1,err),"streamed main-only write");
+            check(session_file_read(p1,id,main_only,n2,err,limits) && n1==n2,"read main-only file");
+            check(main_only.kv.size()==1 && equal(main_only.kv.front(),b.kv.front()),"main-only K/V is exact");
+            fill(201);
+            check(conversation_snapshot_restore(main_only,ss,g,nullptr,err)==ConversationRestore::restored,
+                  "restore main-only file");
+            check(snap_save(main_only,view,ss,g,nullptr,err) && equal(main_only.kv.front(),b.kv.front()),
+                  "recapture restored main-only K/V");
+            fill(177); // subsequent comparisons expect both original B pools
+        }
         std::error_code ec;
         fs::remove_all(dir,ec);
         auto empty_ids=std::vector<int32_t>{};

@@ -813,6 +813,15 @@ public:
     // differ in block size keeps spares per size).
     /// Whether the compact copy holds `(layer, expert)`.
     bool has_resident(int64_t layer, int64_t expert) const;
+    bool open_frozen_ram(std::vector<uint64_t> offsets, uint64_t bytes, uint64_t budget, uint64_t headroom,
+                         std::string& error);
+    const std::vector<uint64_t>& frozen_ram_offsets() const { return complement_offsets_; }
+    void publish_frozen_ram(std::vector<uint64_t>& offsets) noexcept { complement_offsets_.swap(offsets); }
+    bool write_frozen_ram(uint64_t offset, int layer, int expert);
+    bool copy_frozen_file(int layer, int expert, uint8_t* dst) const;
+    int64_t tier_ram_blobs() const { return tier_ram_.load(std::memory_order_relaxed); }
+    int64_t tier_file_blobs() const { return tier_file_.load(std::memory_order_relaxed); }
+    int64_t denied_file_blobs() const { return denied_file_.load(std::memory_order_relaxed); }
     /// Host room for `n` evicted blobs (page-locked when possible).  Idempotent for the same or a smaller `n`.
     /// `bounce`: how many of the last buffers are only staged through and never hold an exchange (STRATA_EXCHANGE_ROTATE
     /// keeps those in the largest block size alone).
@@ -977,7 +986,7 @@ public:
     bool io_sched() const { return io_sched_; }
     bool wants_scores() const override { return io_sched_ && io_pf_; }
     /// Not when the reads are unbuffered: the warmed pages would be read through the file cache, a second time.
-    bool warms() const override { return (!role_ptr_.empty() || io_pf_) && direct_.empty(); }
+    bool warms() const override { return !frozen_ram_ && (!role_ptr_.empty() || io_pf_) && direct_.empty(); }
     /// Of the blobs the file tier read for the decode, how many had been warmed for their layer beforehand.
     int64_t warmed_hits() const { return warm_hits_.load(std::memory_order_relaxed); }
     int64_t warmed() const { return warm_count_.load(std::memory_order_relaxed); }
@@ -1002,7 +1011,7 @@ public:
     bool io_prefetch() const { return io_pf_; }
     /// blob() hands out stage buffers it recycles (the GGUF in place, an unbuffered source, the I/O read-ahead): one
     /// thread at a time (STRATA_PIPED_CONCURRENT is off with such a source)
-    bool stages_blobs() const { return staged(); }
+    bool stages_blobs() const { return !frozen_ram_ && staged(); }
     /// Counts the cached / uncached bytes of every blob read from the files (mincore, page-granular).  Free with
     /// io_prefetch; otherwise opt in with STRATA_IO_STATS=1 (the check costs a few microseconds per blob).
     void set_io_stats(bool on) { io_stats_ = on || io_pf_; }
@@ -1182,6 +1191,8 @@ private:
     void stage_free_events();
     std::atomic<uint64_t> stage_fence_waits_{0};      ///< refills that had to wait for a queued copy
     std::atomic<int64_t> ram_reads_{0};
+    std::atomic<int64_t> tier_ram_{0}, tier_file_{0}, denied_file_{0};
+    bool frozen_ram_ = false;
     std::atomic<uint64_t> file_read_bytes_{0};
     // ---- the Linux I/O path (set_io_prefetch)
     bool io_pf_ = false;

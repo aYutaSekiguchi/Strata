@@ -35,6 +35,10 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/adaptive_range.hpp"
 #include "strata/core/run_manifest.hpp"
+#include "strata/core/dep_route_trace.hpp"
+#include "strata/core/dep_select.hpp"
+#include "strata/core/dep_replay_routes.hpp"
+#include "strata/core/dep_plan.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
@@ -821,7 +825,18 @@ struct Options {
     /// position: `int32 layer, int32 k, k int32 ids, k float weights`.  It is what a hit-rate curve for a
     /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
     /// publishes exactly this much to pinned memory.
-    std::string dump_routing;
+    std::string dump_routing, dep_route_trace, frozen_pool_plan, frozen_plan_directory;
+    std::string dep_select_order;
+    bool dep_select = false;
+    int dep_select_window = 256;
+    double dep_select_reuse_below = 0.5;
+    bool frozen_resident = false;
+    bool frozen_resident_ram = false;
+    bool expert_tier_stats = false;
+    bool dep_trace_speculative = false;
+    int dep_trace_prompt_limit = strata::core::DepRouteTrace::default_prompt_limit;
+    bool dep_recover = false;
+    int dep_recover_max = 3;          // retries per request (the server counts them; locked swaps accumulate)
     bool no_capture = false;          // run the layers directly instead of replaying graphs
     bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
     bool sync_every_layer = false;
@@ -1169,6 +1184,18 @@ void usage() {
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
+                 "  --frozen-pool-plan FILE  restrict Qwen3.8 routing to a static per-layer plan (CUDA / wave32 HIP)\n"
+                 "  --frozen-resident    require all allowed experts in the GPU cache (serial CUDA / wave32 HIP)\n"
+                 "  --frozen-resident-ram  keep only allowed experts, in VRAM and pageable RAM (serial CUDA / wave32 HIP)\n"
+                 "  --expert-tier-stats  report expert payload bytes and per-request tier counters\n"
+                 "  --frozen-plan-dir DIR  register named JSON plans for between-request switches\n"
+                 "  --dep-route-trace FILE  calibration rows for cold Qwen3.8 stdin requests (single GPU)\n"
+                 "  --dep-trace-max-prompt N  raise the prefill-only route trace limit up to 8183\n"
+                 "  --dep-recover  enable serial Qwen3.8 frozen-plan recovery with MTP\n"
+                 "  --dep-select  select a resident core+dynamic plan on low-reuse text chat requests\n"
+                 "  --dep-select-order PATH  Amendment 6 teacher order JSON\n"
+                 "  --dep-select-window N  cold suffix size (default 256)\n"
+                 "  --dep-select-reuse-below R  minimum reuse ratio to keep the plan (default 0.5)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine,\n"
@@ -3721,6 +3748,51 @@ int main(int argc, char** argv) {
         else if (a == "--dump-layers") o.dump_layers = next("--dump-layers");
         else if (a == "--dump-halves") o.dump_halves = next("--dump-halves");
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
+        else if (a == "--dep-route-trace") o.dep_route_trace = next("--dep-route-trace");
+        else if (a == "--dep-trace-speculative") o.dep_trace_speculative = true;
+        else if (a == "--dep-trace-max-prompt") {
+            const char* value = next("--dep-trace-max-prompt");
+            char* end = nullptr;
+            const long n = std::strtol(value, &end, 10);
+            using Trace = strata::core::DepRouteTrace;
+            if (end == value || *end || n < Trace::default_prompt_limit || n > Trace::max_prompt_limit) {
+                std::fprintf(stderr, "strata: --dep-trace-max-prompt must be in [3600, 8183]\n");
+                return 2;
+            }
+            o.dep_trace_prompt_limit = (int) n;
+        }
+        else if (a == "--dep-recover") o.dep_recover = true;
+        else if (a == "--dep-recover-max") o.dep_recover_max = std::atoi(next("--dep-recover-max"));
+        else if (a == "--dep-select") o.dep_select = true;
+        else if (a == "--dep-select-order") o.dep_select_order = next("--dep-select-order");
+        else if (a == "--dep-select-window") {
+            const auto value = std::string(next("--dep-select-window"));
+            size_t used = 0;
+            const auto n = std::stoll(value, &used);
+            if (used != value.size() || n < 1 || n > strata::core::dep_select_max_window)
+                throw std::runtime_error("--dep-select-window must be in 1..4096");
+            o.dep_select_window = (int)n;
+        }
+        else if (a == "--dep-select-reuse-below") {
+            const auto value = std::string(next("--dep-select-reuse-below"));
+            size_t used = 0;
+            const auto x = std::stod(value, &used);
+            if (used != value.size() || !std::isfinite(x) || x <= 0 || x > 1)
+                throw std::runtime_error("--dep-select-reuse-below must be in (0,1]");
+            o.dep_select_reuse_below = x;
+        }
+        else if (a == "--frozen-resident") o.frozen_resident = true;
+        else if (a == "--frozen-resident-ram") o.frozen_resident_ram = true;
+        else if (a == "--expert-tier-stats") o.expert_tier_stats = true;
+        else if (a == "--frozen-plan-dir") {
+            o.frozen_plan_directory = next("--frozen-plan-dir");
+            if (o.frozen_plan_directory.empty()) { std::fprintf(stderr, "frozen plan directory is empty\n"); return 2; }
+        }
+        else if (a == "--frozen-pool-plan") {
+            if (!o.frozen_pool_plan.empty()) { std::fprintf(stderr, "give one frozen pool plan\n"); return 2; }
+            o.frozen_pool_plan = next("--frozen-pool-plan");
+            if (o.frozen_pool_plan.empty()) { std::fprintf(stderr, "frozen pool plan path is empty\n"); return 2; }
+        }
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -4059,6 +4131,132 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+        }
+    }
+    std::unique_ptr<strata::core::DepPlan> routing_plan;
+    std::map<std::string, strata::core::DepPlan> switch_plans;
+    std::vector<strata::core::DepPlan::Pair> dep_seed_profile;
+    std::string serving_plan_name;
+    auto free_plan_device = [](uint32_t* p) { if (p) (void) cudaFree(p); };
+    std::unique_ptr<uint32_t, decltype(free_plan_device)> routing_device(nullptr, free_plan_device);
+    if (!o.frozen_pool_plan.empty()) {
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+        std::fprintf(stderr, "DEP plans require the CUDA or wave32 HIP engine\n");
+        return 2;
+#endif
+        if (!o.draft_model.empty()) {
+            std::fprintf(stderr, "DFlash2 is unavailable with a DEP plan\n");
+            return 2;
+        }
+        if (!o.mtp.empty() && (o.spec < 2 || std::getenv("STRATA_MTP_ROOM_MIN"))) {
+            std::fprintf(stderr, "DEP with MTP needs --spec >= 2 and no draft-expert lending\n");
+            return 2;
+        }
+        if (o.native_preset.empty() || o.batch > 0 || !o.layer_split.empty() || o.peer_device >= 0 ||
+            o.pipeline_windows > 0 || o.remote_expert_opt ||
+            std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; }) ||
+            std::any_of(o.expert_cache_remote_auto.begin(), o.expert_cache_remote_auto.end(), [](bool on) { return on; })) {
+            std::fprintf(stderr, "DEP plans require native Qwen3.8 with serial single-GPU requests\n");
+            return 2;
+        }
+        std::string plan_error;
+        routing_plan = std::make_unique<strata::core::DepPlan>();
+        if (!routing_plan->load(o.frozen_pool_plan, plan_error)) {
+            std::fprintf(stderr, "%s\n", plan_error.c_str());
+            return 2;
+        }
+        if (!routing_plan->identity()) {
+            auto positive = [](const char* name) {
+                const char* val = std::getenv(name);
+                return val != nullptr && std::atof(val) > 0.0;
+            };
+            if (positive("STRATA_ROUTE_PRIOR") || positive("STRATA_ROUTE_RESIDENT") ||
+                positive("STRATA_ROUTE_TAIL_SKIP") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE")) {
+                std::fprintf(stderr, "restricted DEP plans require route prior, resident reranking, tail skip and route overrides off\n");
+                return 2;
+            }
+        }
+    }
+    if (o.frozen_resident || o.frozen_resident_ram) {
+        if (!routing_plan || !o.serve || o.vram_elastic || o.kv_grow || o.prefill_head_alias ||
+            o.no_pool || o.no_capture || o.no_token_graph ||
+            (std::getenv("STRATA_KV_GROW") && std::getenv("STRATA_KV_GROW")[0] != '\0' &&
+             std::getenv("STRATA_KV_GROW")[0] != '0')) {
+            std::fprintf(stderr, "strict DEP residency needs a static cache and a serial plan-enabled verifier\n");
+            return 2;
+        }
+        o.no_prefill_borrow = true;
+        o.mmap_experts = true;
+        o.expert_tier_stats = true;
+        o.pcie_frac = 0.0;   // the pageable tier supplies the CPU pool, not direct GPU reads
+        o.adapt_every = 0;
+        o.adapt_swaps = 0;
+        strata::core::dep_strict_residency = o.frozen_resident;
+        strata::core::dep_ram_residency = o.frozen_resident_ram;
+        if (o.frozen_resident_ram) {
+            if (o.frozen_resident || routing_plan->identity() ||
+                (std::getenv("STRATA_EXPERT_NIBBLE") && std::atoi(std::getenv("STRATA_EXPERT_NIBBLE")) != 0)) {
+                std::fprintf(stderr, "DEP RAM mode needs a restricted plan and unconverted slots; choose one residency mode\n");
+                return 2;
+            }
+            o.expert_cache_per_layer = true;
+        }
+    }
+    if (!o.frozen_plan_directory.empty()) {
+        if (!(o.frozen_resident || o.frozen_resident_ram) || !routing_plan || !o.serve ||
+            (std::getenv("STRATA_EXPERT_NIBBLE") && std::atoi(std::getenv("STRATA_EXPERT_NIBBLE")) != 0)) {
+            std::fprintf(stderr, "DEP plan switching needs frozen residency and unconverted expert slots\n");
+            return 2;
+        }
+        try {
+            serving_plan_name = std::filesystem::path(o.frozen_pool_plan).stem().string();
+            for (const auto& entry : std::filesystem::directory_iterator(o.frozen_plan_directory)) {
+                if (entry.path().extension() != ".json" || !entry.is_regular_file()) continue;
+                const std::string name = entry.path().stem().string();
+                if (!strata::core::dep_plan_name(name) || switch_plans.size() >= 512)
+                    throw std::runtime_error("invalid registered plan ID or more than 512 plans");
+                strata::core::DepPlan p;
+                std::string error;
+                if (!p.load(entry.path().string(), error)) throw std::runtime_error(name + ": " + error);
+                if (!strata::core::dep_switch_compatible(*routing_plan, p))
+                    throw std::runtime_error(name + ": plans must keep each restricted layer's slot capacity");
+                switch_plans.emplace(name, std::move(p));
+            }
+            const auto first = switch_plans.find(serving_plan_name);
+            if (first == switch_plans.end() || first->second.hash != routing_plan->hash)
+                throw std::runtime_error("initial plan must be in the registry under its file stem");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "DEP registry: %s\n", e.what());
+            return 2;
+        }
+    }
+    if (o.dep_recover &&
+        (switch_plans.empty() || !o.dep_route_trace.empty() ||
+         o.mtp.empty() || std::getenv("STRATA_FOLLOW") ||
+         std::getenv("STRATA_DBG_ROUTE_OVERRIDE"))) {
+        std::fprintf(stderr, "DEP recovery requires registered resident plans and MTP without tracing overrides\n");
+        return 2;
+    }
+    auto dep_teacher = std::unique_ptr<strata::core::DepSelectOrder>();
+    if (o.dep_select) {
+        if (!o.serve || !o.frozen_resident_ram || !routing_plan || o.mtp.empty() ||
+            !o.dep_route_trace.empty() || o.batch > 0 || o.pipeline_windows > 0 || !o.draft_model.empty() ||
+            !strata::core::dep_select_base(*routing_plan)) {
+            std::fprintf(stderr, "DEP selection requires serial resident core+dynamic serving with MTP and no trace\n");
+            return 2;
+        }
+        o.expert_tier_stats = true;
+        for (const auto& [name, plan] : switch_plans) {
+            if (plan.core != routing_plan->core) {
+                std::fprintf(stderr, "DEP selection registry must keep the same protected core: %s\n", name.c_str());
+                return 2;
+            }
+        }
+        dep_teacher = std::make_unique<strata::core::DepSelectOrder>();
+        std::string error;
+        if (!strata::core::dep_select_load_order(o.dep_select_order, *routing_plan, *dep_teacher, error)) {
+            std::fprintf(stderr, "DEP selection teacher order: %s\n", error.c_str());
+            return 2;
         }
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
@@ -5340,6 +5538,39 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        if (routing_plan) {
+            using strata::core::DepPlan;
+            if (g.family != strata::ModelFamily::Qwen4Exp || g.n_layers != DepPlan::layers ||
+                g.n_expert != DepPlan::experts || K != DepPlan::k ||
+                (!routing_plan->model.empty() &&
+                 std::filesystem::path(o.native_shards.front()).filename().string() != routing_plan->model)) {
+                std::fprintf(stderr, "DEP plan belongs to a different model or routing geometry\n");
+                return 2;
+            }
+            const auto shard_name = std::filesystem::path(o.native_shards.front()).filename().string();
+            for (const auto& [name, plan] : switch_plans) {
+                if (!plan.model.empty() && plan.model != shard_name) {
+                    std::fprintf(stderr, "DEP plan %s belongs to a different model\n", name.c_str());
+                    return 2;
+                }
+            }
+            if (!routing_plan->identity()) {
+                uint32_t* device = nullptr;
+                const size_t bytes = sizeof(routing_plan->masks);
+                if (cudaMalloc((void**) &device, bytes) != cudaSuccess) {
+                    std::fprintf(stderr, "cannot allocate DEP plan mask on the device\n");
+                    return 1;
+                }
+                routing_device.reset(device);
+                if (cudaMemcpy(device, routing_plan->masks.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    std::fprintf(stderr, "cannot upload DEP plan mask\n");
+                    return 1;
+                }
+                strata::core::dep_plan_device = device;
+            }
+            strata::core::dep_plan = routing_plan.get();
+            std::fprintf(stderr, "DEP plan %s identity=%d\n", routing_plan->hash.c_str(), routing_plan->identity());
+        }
         using RST = strata::kernels::RopeScalingType;
         if (!o.rope_scaling.empty()) {
             // the early validation pinned the spelling; `none` here is the CLI opting OUT of the model file's keys
@@ -6415,6 +6646,11 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
+    }
+    if (routing_plan && !routing_plan->identity()) {
+        if (o.frozen_resident_ram) dep_seed_profile = profile;
+        routing_plan->prioritize(profile, o.frozen_resident || o.frozen_resident_ram);
+        if (o.expert_cache == 0) o.expert_cache = -1;
     }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
@@ -7666,7 +7902,8 @@ int main(int argc, char** argv) {
                 free_now = (uint64_t) strata::core::device_free_bytes();
             }
             const uint64_t need = strata::program::split_walk::draft_layer_need_bytes(layer_b, head_b);   // + the cache the loan needs (214 slots, 543 MiB) + what is allocated after it and the drafter beyond DFlash2 (measured: DFlash2 alone ends 391 MiB free, MTP 41 at the same cache)
-            if (!fec1 && !fec2 && strata::program::split_walk::draft_layer_short(free_now, layer_b, head_b)) {
+            if (!routing_plan && !o.dep_trace_speculative && !fec1 && !fec2 &&
+                strata::program::split_walk::draft_layer_short(free_now, layer_b, head_b)) {
                 const std::string card = split_walk_drafter ? "CUDA" + std::to_string(draft_dev < 0 ? 0 : draft_dev) + ": " : std::string();
                 std::fprintf(stderr, "strata generate: short of GPU memory: %s%.2f GiB is free, and the draft layer (%.2f GiB), the head (%.2f GiB) and a working cache "
                                      "need about %.2f GiB: this start runs without the draft layer (decode is slower; STRATA_MTP_KEEP=1 keeps it)\n",
@@ -8130,7 +8367,7 @@ int main(int argc, char** argv) {
                                  "for %.0f%% of the experts (it helps from 55%%: 32 GB-class RAM, decode +20..34%% measured); "
                                  "STRATA_IO_PREFETCH=1 turns it on anyway\n", src.cache_room_ratio() * 100.0);
 #endif
-        if (io_pf_default || (io_pf_env != nullptr && std::atoi(io_pf_env) != 0)) {
+        if (!(o.frozen_resident || o.frozen_resident_ram) && (io_pf_default || (io_pf_env != nullptr && std::atoi(io_pf_env) != 0))) {
             const char* th = std::getenv("STRATA_IO_PF_THREADS");
             src.set_io_prefetch(true, th != nullptr ? std::atoi(th) : 0);
             io_pf_by_default = io_pf_default && src.io_prefetch();
@@ -8784,6 +9021,10 @@ int main(int argc, char** argv) {
             sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
         int64_t q = sum > 0 ? (int64_t) (cap / sum) : 0;
         if (q > g.n_expert) q = g.n_expert;
+        if (o.frozen_resident_ram) {
+            q = std::min<int64_t>(q, *std::max_element(routing_plan->counts.begin(), routing_plan->counts.end()));
+            if (q <= 0) { std::fprintf(stderr, "DEP RAM mode requires at least one GPU slot per layer\n"); return 2; }
+        }
         if (q > 0) {
             per_layer_bytes = sum;
             sized_slots.reserve((size_t) q * (size_t) g.n_layers);
@@ -10336,6 +10577,22 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
+    auto check_dep_residency = [&](bool report) {
+        if (!routing_plan) return true;
+        strata::core::DepPlan::Pair first{};
+        const int missing = routing_plan->missing(host_res, xcache.slots(), first);
+        if (report || (o.frozen_resident && missing))
+            std::fprintf(stderr, "DEP_RESIDENCY hash=%s strict=%d allowed=%d allowed_misses=%d\n",
+                         routing_plan->hash.c_str(), o.frozen_resident, routing_plan->allowed_count(), missing);
+        if (!o.frozen_resident || !missing) return true;
+        err = "DEP allowed-expert cache miss at layer " + std::to_string(first.first) +
+              ", expert " + std::to_string(first.second) + " (" + std::to_string(missing) + " missing)";
+        return false;
+    };
+    if (!o.frozen_resident_ram && !check_dep_residency(true)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 1;
+    }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
@@ -11108,7 +11365,19 @@ int main(int argc, char** argv) {
     int64_t region_chunk = 0;   // the chunk the RAM copy's lend region was sized for (the warning below names it)
     int64_t region_today = 0, region_today_k = 0;   // today's chunk and its start-up loan, which the scan keeps when the RAM holds less
 #endif
-    if (o.resident_cpu_experts) {
+    if (o.frozen_resident || o.frozen_resident_ram) {
+        std::array<uint64_t, strata::core::DepPlan::layers> sizes{};
+        for (size_t l = 0; l < sizes.size(); ++l) sizes[l] = src.blob_bytes(l);
+        std::vector<uint64_t> offsets;
+        uint64_t bytes = 0;
+        if (srcp != &src || !strata::core::dep_ram_layout(*routing_plan, host_res, sizes, offsets, bytes) ||
+            (o.frozen_resident && bytes != 0) ||
+            !src.open_frozen_ram(std::move(offsets), bytes, o.resident_budget, o.resident_headroom, err)) {
+            std::fprintf(stderr, "DEP RAM placement failed: %s\n", err.empty() ? "invalid cache/source layout" : err.c_str());
+            return 1;
+        }
+        xcache.close_admissions();
+    } else if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
         if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
             int64_t chunk = o.prefill_chunk;
@@ -11435,6 +11704,58 @@ int main(int argc, char** argv) {
                          ev, v.why.c_str());
         return false;
     };
+    if (o.dep_select) {
+        if (multi_gpu || o.peer_device >= 0 || o.remote_expert_opt || o.batch > 0 || o.pipeline_windows > 0 ||
+            o.adapt_every != 0 || o.adapt_swaps != 0 || o.pcie_frac != 0.0 || o.no_ple ||
+            g.n_layers != 48 || g.n_expert != 512 || ss.k != 10 || std::getenv("STRATA_FOLLOW") ||
+            std::getenv("STRATA_DBG_ROUTE_OVERRIDE")) {
+            std::fprintf(stderr, "DEP selection requires native Qwen3.8 on one GPU with fixed expert residency\n");
+            return 2;
+        }
+        strata::core::dep_select_available = true;
+    }
+    std::unique_ptr<strata::core::DepRouteTrace> dep_route_trace;
+    if (o.dep_trace_prompt_limit > strata::core::DepRouteTrace::default_prompt_limit &&
+        (o.dep_route_trace.empty() || o.dep_trace_speculative || !o.mtp.empty() ||
+         o.dep_trace_prompt_limit > o.max_context - 9)) {
+        std::fprintf(stderr, "strata: the extended DEP trace is prefill-only and must fit the context\n");
+        return 2;
+    }
+    if (o.dep_trace_speculative && (o.dep_route_trace.empty() || o.mtp.empty() ||
+        !strata::core::serve_stop_bound_on(std::getenv("STRATA_SERVE_STOP_BOUND")))) {
+        std::fprintf(stderr, "speculative DEP tracing needs MTP, a trace file and bounded commits\n");
+        return 2;
+    }
+    if (!o.dep_route_trace.empty()) {
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+        std::fprintf(stderr, "strata: DEP route collection requires the CUDA or wave32 HIP engine\n");
+        return 2;
+#endif
+        auto env_on = [](const char* key) {
+            const char* val = std::getenv(key);
+            return val && *val && std::atof(val) != 0.0;
+        };
+        if (!o.serve || multi_gpu || o.peer_device >= 0 || o.remote_expert_opt || o.batch > 0 ||
+            o.pipeline_windows > 0 || o.prompt_cache != 0 || o.conversation_cache_mib != 0 ||
+            (!o.mtp.empty() && !o.dep_trace_speculative) || !o.draft_model.empty() || o.suffix_draft != 0 || o.lookup_max_t > 0 ||
+            o.lookup_chain != 0 || o.adapt_swaps != 0 || o.pcie_frac != 0.0 || o.no_ple ||
+            g.n_layers != 48 || g.n_expert != 512 || ss.k != 10 ||
+            env_on("STRATA_ROUTE_PRIOR") || env_on("STRATA_ROUTE_RESIDENT") ||
+            std::getenv("STRATA_DBG_ROUTE_OVERRIDE") || std::getenv("STRATA_FOLLOW") ||
+            !std::getenv("STRATA_ROUTE_TAIL_SKIP") || env_on("STRATA_ROUTE_TAIL_SKIP") ||
+            !std::getenv("STRATA_FUSE_HITS") || env_on("STRATA_FUSE_HITS")) {
+            std::fprintf(stderr, "strata: DEP trace requires cold Qwen3.8, PLE on, "
+                                 "one GPU, fixed residency, tail-skip and fuse-hits explicitly off\n");
+            return 2;
+        }
+        dep_route_trace = std::make_unique<strata::core::DepRouteTrace>();
+        if (o.dep_trace_speculative) dep_route_trace->allow_speculation();
+        if (!dep_route_trace->open(o.dep_route_trace, err)) {
+            std::fprintf(stderr, "strata: %s\n", err.c_str());
+            return 2;
+        }
+        strata::core::dep_route_trace = dep_route_trace.get();
+    }
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -12910,6 +13231,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        std::string reuse_plan_hash = routing_plan ? routing_plan->hash : std::string{};
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -13116,6 +13438,20 @@ int main(int argc, char** argv) {
             }
             id.model = *model_fp;
             id.config = *config_fp;
+            if (routing_plan) {
+                strata::core::SessionIdentityBuilder key(id.config);
+                key.str("dep_plan_hash", routing_plan->hash);
+                key.i64("dep_strict_residency", o.frozen_resident);
+                // Plan-only runs can compute the same selected expert on the
+                // CPU or GPU. Include this numeric choice in saved state.
+                if (o.frozen_resident_ram) {
+                    std::array<uint8_t, strata::core::DepPlan::layers * strata::core::DepPlan::experts> gpu{};
+                    std::transform(host_res.begin(), host_res.end(), gpu.begin(), [](int32_t slot) { return slot >= 0; });
+                    key.bytes("dep_gpu_membership", gpu.data(), gpu.size());
+                } else if (!o.frozen_resident)
+                    key.bytes("dep_residency", host_res.data(), host_res.size() * sizeof(int32_t));
+                id.config = key.digest();
+            }
             return true;
         };
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
@@ -13844,7 +14180,7 @@ int main(int argc, char** argv) {
                 for (const auto& f : strata::kernels::cpu::expert_layout().fmt)
                     nvfp4_experts = nvfp4_experts || f.gu_type == strata::kernels::cpu::kNvfp4Type ||
                                     f.d_type == strata::kernels::cpu::kNvfp4Type;
-            const bool tail_default_path = tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch == 0 &&
+            const bool tail_default_path = (!routing_plan || routing_plan->identity()) && tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch == 0 &&
                                            decode_defaults_arch_ok() &&
                                            o.peer_device < 0;
             const bool tail_default_ok = tail_default_path && !nvfp4_experts;
@@ -15050,7 +15386,19 @@ int main(int argc, char** argv) {
                 M.engine("engine", stages.empty() ? "native-single-gpu" : "native-layer-split");
                 M.engine("stages", std::to_string(stages.size() + 1));
                 M.engine("kv_format", o.kv);
+                if (routing_plan) {
+                    M.engine("dep_plan_hash", routing_plan->hash);
+                    M.engine("dep_plan_identity", routing_plan->identity() ? "1" : "0");
+                    strata::core::DepPlan::Pair missing_at{};
+                    M.engine("dep_strict_residency", o.frozen_resident ? "1" : "0");
+                    M.engine("dep_ram_residency", o.frozen_resident_ram ? "1" : "0");
+                    M.budget("dep_allowed_experts", routing_plan->allowed_count());
+                    const auto vram_misses = routing_plan->missing(host_res, xcache.slots(), missing_at);
+                    M.budget("dep_allowed_vram_misses", vram_misses);
+                    M.budget("dep_allowed_misses", o.frozen_resident_ram ? 0 : vram_misses);
+                }
                 M.engine("drafter", !o.mtp.empty() ? "mtp" : "none-or-lookup");
+                M.budget("mtp_expert_vram_bytes", (int64_t) mtp.experts_bytes());
                 M.engine("spec_window", std::to_string(o.spec));
                 M.engine("pipeline_windows", std::to_string(o.pipeline_windows));
                 M.engine("ple_io", o.ple_io);
@@ -15061,6 +15409,16 @@ int main(int argc, char** argv) {
                 M.budget("expert_cache_all_mib", mib_all);
                 M.budget("expert_slots_primary", slots_primary);
                 M.budget("expert_cache_primary_mib", mib_primary);
+                // Bind calibration A/B runs to the actual placement, not just
+                // an auto-cache request or the seed profile.
+                if (dep_route_trace || std::getenv("STRATA_DEP_PARITY")) {
+                    uint64_t residency_hash = 14695981039346656037ull;
+                    for (int32_t id : host_res) {
+                        residency_hash ^= (uint32_t) id;
+                        residency_hash *= 1099511628211ull;
+                    }
+                    M.engine("expert_residency_hash", std::to_string(residency_hash));
+                }
                 M.budget("vram_reserve_mib", (int64_t) o.vram_reserve_mib);
                 M.budget("prefill_chunk_cap", (int64_t) o.prefill_chunk);
                 M.budget("prefill_stages", (int64_t) sp.stage_count());
@@ -15198,6 +15556,56 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+        if (dep_route_trace || o.expert_tier_stats) {
+            auto& m = strata::core::manifest::instance();
+            if (dep_route_trace)
+                m.engine("dep_calibration", o.dep_trace_speculative
+                         ? "q38-route-v1; accepted speculative input rows only; no prefix reuse"
+                         : "q38-route-v1; accepted input rows only; no prefix reuse");
+            m.engine("dep_cpu_gpu_experts", "decode misses on CPU and resident hits on GPU; batched prefill computes on GPU");
+            m.engine("dep_prompt_f16_effective", strata::prefill::prompt_f16() ? "1" : "0");
+            for (const char* name : {"STRATA_HIP_PROMPT_F16", "STRATA_SELECT_SIMT", "STRATA_SELECT_WMMA",
+                                     "STRATA_PREFILL_CPU_SHARE", "STRATA_IQ_MT_MIN", "STRATA_ROUTE_PRIOR",
+                                     "STRATA_ROUTE_RESIDENT", "STRATA_ROUTE_TAIL_SKIP", "STRATA_FUSE_HITS",
+                                     "STRATA_PREFILL_MMQ", "STRATA_DENSE_MMQ", "STRATA_PREFILL_LAYER_MAJOR",
+                                     "STRATA_PREFILL_BF16X2", "STRATA_HC_Q8", "STRATA_QFUSE", "STRATA_GDN_PP",
+                                     "STRATA_HIP_ROUTER_FAST", "STRATA_PCIE_START", "STRATA_DEFAULTS"}) {
+                const char* val = std::getenv(name);
+                m.engine(name, val ? val : "unset");
+            }
+            m.budget("dep_adapt_every", o.adapt_every);
+            m.budget("dep_adapt_swaps", o.adapt_swaps);
+            m.budget("dep_pcie_share_256", drive.d.pcie_num);
+            m.budget("dep_tail_skip_rank", strata::core::tail_skip_rank());
+            m.write("dep-ready");
+        }
+        if (o.dep_recover) std::printf("INFO dep_recovery=1\n");
+        if (o.dep_select) std::printf("INFO dep_select=1\n");
+        if (!switch_plans.empty()) {
+            std::printf("INFO dep_plan_default=%s dep_plan_ids=", serving_plan_name.c_str());
+            const char* sep = "";
+            for (const auto& entry : switch_plans) {
+                std::printf("%s%s", sep, entry.first.c_str());
+                sep = ",";
+            }
+            std::printf("\n");
+        }
+        if (o.expert_tier_stats) {
+            uint64_t gpu_bytes = 0, file_bytes = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) for (int64_t e = 0; e < g.n_expert; ++e) {
+                const uint64_t bytes = src.blob_bytes(l);
+                if (xcache.slot_of(l, e) >= 0) gpu_bytes += bytes;
+                else if (srcp == &src && !src.has_resident(l, e)) file_bytes += bytes;
+            }
+            std::printf("INFO tier_gpu_bytes=%llu tier_gpu_allocated_bytes=%llu tier_ram_bytes=%llu "
+                        "tier_file_only_bytes=%llu tier_mode=%s\n", (unsigned long long) gpu_bytes,
+                        (unsigned long long) xcache.bytes(), (unsigned long long) src.resident_bytes(),
+                        (unsigned long long) file_bytes,
+                        o.frozen_resident_ram ? "gpu-ram" : o.frozen_resident ? "gpu-only" : "unrestricted");
+        }
+        if (use_mtp)
+            std::printf("INFO mtp_expert_vram_bytes=%llu mtp_expert_ram_bytes=%llu\n", (unsigned long long) mtp.experts_bytes(),
+                        (unsigned long long) mtp.expert_ram_bytes());
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -16623,6 +17031,185 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+        const char* prefix_invalidation = "none";
+        auto invalidate_plan_reuse = [&](const char* reason) {
+            live_ok = false;
+            live.clear();
+            live_imgs.clear();
+            checks.clear();
+            tail_ckpt_len = -1;
+            conversations.clear();
+            kva_floors.clear();
+            prefix_invalidation = reason;
+        };
+        std::string recovery_base;
+        strata::core::DepPlan recovery_plan;   // the effective plan at the first APPLY: RESTORE returns to it (online plans have no name)
+        auto switch_plan_to = [&](const std::string& name, std::string& error,
+                                  const strata::core::DepPlan* supplied = nullptr, bool online = false) {
+            using strata::core::DepMove;
+            using strata::core::DepSwitchResult;
+            const auto it = switch_plans.find(name);
+            if (it == switch_plans.end() && !supplied) { error = "unknown DEP plan ID"; return DepSwitchResult::refused; }
+            const auto& candidate = supplied ? *supplied : it->second;
+            if (routing_plan->hash == candidate.hash) {
+                serving_plan_name = name;
+                return DepSwitchResult::committed;
+            }
+            std::string next_name = name, next_key = candidate.hash;
+            strata::core::DepPlan target = candidate;
+            std::vector<DepMove> moves;
+            if (!srcp || nib_x.active()) {
+                if (error.empty()) error = "DEP switch needs a readable source and native cache slots";
+                return DepSwitchResult::refused;
+            }
+            std::vector<int32_t> next_res = host_res;
+            std::vector<uint64_t> next_ram;
+            if (o.frozen_resident_ram) {
+                if (!strata::core::dep_tier_moves(*routing_plan, target, host_res, src.frozen_ram_offsets(), dep_seed_profile,
+                                                  next_res, next_ram, moves, error)) return DepSwitchResult::refused;
+            } else if (!strata::core::dep_switch_moves(*routing_plan, target, host_res, (int) xcache.slots(), moves, error)) {
+                return DepSwitchResult::refused;
+            }
+            for (const auto& m : moves) {
+                if (m.ram_offset != UINT64_MAX) continue;
+                if (xcache.slot_of(m.layer, m.old_id) != m.slot || xcache.slot_of(m.layer, m.new_id) >= 0) {
+                    error = "DEP switch cache ownership disagrees with the residency table";
+                    return DepSwitchResult::refused;
+                }
+                next_res[m.layer * strata::core::DepPlan::experts + m.old_id] = -1;
+                next_res[m.layer * strata::core::DepPlan::experts + m.new_id] = m.slot;
+            }
+            strata::core::DepPlan::Pair first{};
+            if (!o.frozen_resident_ram && target.missing(next_res, xcache.slots(), first)) {
+                error = "DEP switch could not cover all target experts";
+                return DepSwitchResult::refused;
+            }
+            const strata::core::OnDevice on(ver.device());
+            strata::core::conversation_checkpoint_join(nullptr);
+            strata::core::conversation_park_join();
+            if (!ver.wait_commit(error) || !sp.idle(error) || (use_mtp && !mtp.idle(error)) || cudaDeviceSynchronize() != cudaSuccess) {
+                if (error.empty()) error = "could not quiesce the DEP switch";
+                return DepSwitchResult::poisoned;
+            }
+            const auto& layout = strata::kernels::cpu::expert_layout();
+            std::vector<uint8_t> verify_bytes(layout.max_blob);
+            std::vector<uint8_t> input_bytes(layout.max_blob);
+            size_t completed_transfers = 0;
+            std::printf("DEP_SWITCH_PROGRESS 0\n");
+            std::fflush(stdout);
+            auto transfer = [&](const DepMove& m, bool forward, bool& dirty, std::string& e) {
+                if (online && forward && stop_req.load()) { e = "online DEP switch cancelled"; return false; }
+                const int id = forward ? m.new_id : m.old_id;
+                if (m.ram_offset != UINT64_MAX) {
+                    dirty = true;
+                    if (!src.write_frozen_ram(m.ram_offset, m.layer, id)) { e = "could not write DEP RAM slot"; return false; }
+                } else {
+                    if (!src.copy_frozen_file(m.layer, id, input_bytes.data())) {
+                        e = "could not read a DEP expert from its source";
+                        return false;
+                    }
+                    const uint8_t* data = input_bytes.data();
+                    const size_t bytes = layout.blob_bytes(m.layer);
+                    dirty = true;
+                    if (!xcache.fill_slot_blocking(m.slot, data, e, (int64_t) bytes)) return false;
+                    if (cudaMemcpy(verify_bytes.data(), xcache.device_slot(m.slot), bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        std::memcmp(data, verify_bytes.data(), bytes) != 0) {
+                        e = "DEP expert cache write did not verify";
+                        return false;
+                    }
+                }
+                if (++completed_transfers % 64 == 0) {
+                    std::printf("DEP_SWITCH_PROGRESS %zu\n", completed_transfers);
+                    std::fflush(stdout);
+                }
+                return true;
+            };
+            auto publish = [&](bool forward, std::string& e) {
+                if (online && forward && stop_req.load()) { e = "online DEP switch cancelled"; return false; }
+                const auto& plan = forward ? target : *routing_plan;
+                const auto& map = forward ? next_res : host_res;
+                if (cudaMemcpy(routing_device.get(), plan.masks.data(), sizeof(plan.masks), cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(d_res, map.data(), map.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                    e = "DEP switch could not publish device masks and residency";
+                    return false;
+                }
+                return true;
+            };
+            const auto result = strata::core::dep_switch_transaction(moves, transfer, publish, error);
+            if (result != DepSwitchResult::committed) return result;
+            if (use_mtp && !mtp.reset_plan_kv(error)) return DepSwitchResult::poisoned;
+            for (const auto& m : moves)
+                if (m.ram_offset == UINT64_MAX) xcache.replace(m.layer, m.old_id, m.new_id);
+            if (o.frozen_resident_ram) src.publish_frozen_ram(next_ram);
+            std::copy(next_res.begin(), next_res.end(), host_res.begin());  // existing graph/Prefill host pointers stay valid
+            *routing_plan = std::move(target);
+            serving_plan_name = std::move(next_name);
+            if (reuse_plan_hash != next_key) {
+                const bool recovery = (supplied && !online) || !recovery_base.empty();
+                invalidate_plan_reuse(recovery ? "recovery" : "plan_switch");
+                reuse_plan_hash = std::move(next_key);
+            }
+            auto& m = strata::core::manifest::instance();
+            m.engine("dep_plan_hash", routing_plan->hash);
+            m.engine("dep_plan_id", serving_plan_name);
+            std::fprintf(stderr, "DEP_SWITCH plan=%s hash=%s changed_slots=%zu\n",
+                         serving_plan_name.c_str(), routing_plan->hash.c_str(), moves.size());
+            if (o.frozen_resident_ram) {
+                const size_t ram_moves = std::count_if(moves.begin(), moves.end(), [](const auto& m) {
+                    return m.ram_offset != UINT64_MAX;
+                });
+                std::fprintf(stderr, "DEP_TIER_SWITCH gpu_slots=%zu ram_slots=%zu\n", moves.size() - ram_moves, ram_moves);
+            }
+            return result;
+        };
+        struct SelectReceipt {
+            const char* reason;
+            int64_t reused, prompt;
+            int window = 0;
+            uint64_t suffix_hash = 0;
+            uint64_t probe_hash = 0;   // what the probe actually carried (the server compresses the prompt)
+            uint64_t admission = 0;    // the one-shot id of this DEP_SELECT_NEEDED, echoed by the probe
+        };
+        std::optional<SelectReceipt> select_pending;
+        uint64_t select_admission = 0;   // rises with every DEP_SELECT_NEEDED: a probe can only spend its own
+        uint64_t req_select_admission = 0;   // the line's own `sel=` (a GEN parses it, the probe of that request echoes it)
+        bool select_seen = false;
+        auto select_receipt = [&](const SelectReceipt& r, const char* status, double probe_ms = 0,
+                                  double score_ms = 0, double switch_ms = 0, int changes = 0, bool same = false) {
+            char json[640];
+            std::snprintf(json, sizeof json,
+                          "{\"triggered\":%s,\"reason\":\"%s\",\"status\":\"%s\","
+                          "\"reused_before\":%lld,\"prompt_tokens\":%lld,\"window_tokens\":%d,"
+                          "\"window\":%d,\"reuse_below\":%.17g,\"probe_ms\":%.3f,\"score_ms\":%.3f,"
+                          "\"switch_ms\":%.3f,\"plan_hash\":\"%s\",\"probe_hash\":\"%016llx\","
+                          "\"changed_from_previous\":%d,\"same_hash\":%s}",
+                          r.window ? "true" : "false", r.reason, status, (long long) r.reused, (long long) r.prompt,
+                          r.window, o.dep_select_window, o.dep_select_reuse_below, probe_ms, score_ms, switch_ms,
+                          routing_plan->hash.c_str(), (unsigned long long) r.probe_hash, changes, same ? "true" : "false");
+            std::printf("DEP_SELECT %s\n", json);
+            std::fflush(stdout);
+            std::fprintf(stderr, "DEP_SELECT %s\n", json);
+        };
+        // The probe and the public graphs address the same device allocation.
+        // Neither the published residency nor its plan is changed by this mask.
+        struct SelectMask {
+            uint32_t* device;
+            const strata::core::DepPlan& base;
+            bool active = false;
+            bool apply() {
+                active = true;
+                return cudaMemcpy(device, base.core.data(), sizeof(base.core), cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            bool restore() {
+                strata::core::dep_select_votes = nullptr;
+                if (!active) return true;
+                active = false;
+                return cudaDeviceSynchronize() == cudaSuccess &&
+                    cudaMemcpy(device, base.masks.data(), sizeof(base.masks), cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            ~SelectMask() { if (!restore()) std::abort(); }
+        };
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -16658,6 +17245,28 @@ int main(int argc, char** argv) {
             } else if (!next_line(line)) {
                 break;
             }
+            const bool select_probe = line.rfind("DEP_SELECT_PROBE ", 0) == 0;
+            std::optional<SelectReceipt> selected_request;
+            if (select_probe) {
+                // the probe must be the one this admission asked for, checked BEFORE the receipt is taken: a probe
+                // that lost its id (a cancelled or switched-away request) neither spends nor wipes another request's
+                // receipt.  Read here, not from the GEN key parse below: this line carries its own id.
+                const size_t sel_at = line.find(" sel=");
+                const uint64_t probe_id = sel_at == std::string::npos
+                    ? 0 : std::strtoull(line.c_str() + sel_at + 5, nullptr, 10);
+                if (!o.dep_select || !select_pending || !probe_id || probe_id != select_pending->admission) {
+                    std::printf("ERR no DEP selection is pending\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                selected_request = std::exchange(select_pending, std::nullopt);
+                line.replace(0, sizeof("DEP_SELECT_PROBE ") - 1, "GEN 1 ckpt=0 ");
+            } else if (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 || line.rfind("BGEN ", 0) == 0 ||
+                       line.rfind("BGENI ", 0) == 0) {
+                // a new request: a selection whose probe was cancelled (or never sent) is gone, so its receipt can
+                // neither score this prompt nor survive into a later one
+                select_pending = std::nullopt;
+            }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -16688,7 +17297,8 @@ int main(int argc, char** argv) {
             }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
-                if (batch_on()) verr = "VRAM: not while batch slots are decoding";
+                if (o.frozen_resident || o.frozen_resident_ram) verr = "VRAM: frozen DEP cache cannot be resized";
+                else if (batch_on()) verr = "VRAM: not while batch slots are decoding";
                 else vram_command(line, verr);
                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
                 std::fflush(stdout);
@@ -16724,6 +17334,57 @@ int main(int argc, char** argv) {
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
             if (line == "QUIT") break;
+            const bool recover_apply = line.rfind("DEP_RECOVERY_APPLY ", 0) == 0;
+            if (recover_apply || line == "DEP_RECOVERY_RESTORE") {
+                using strata::core::DepSwitchResult;
+                const auto t0 = Clock::now();
+                std::string error;
+                DepSwitchResult result = DepSwitchResult::refused;
+                if (!o.dep_recover) error = "DEP recovery is disabled";
+                else if (recover_apply) {   // a later retry applies over the active replacement; the base stays the first one
+                    strata::core::DepPlan target;
+                    const std::string base = recovery_base.empty() ? serving_plan_name : recovery_base;
+                    const size_t first = sizeof("DEP_RECOVERY_APPLY ") - 1;
+                    const size_t after_hash = line.find(' ', first);
+                    if (after_hash == std::string::npos || line.substr(first, after_hash - first) != routing_plan->hash) {
+                        error = "active plan hash differs from the recovery base";
+                    } else if (target.load(line.substr(after_hash + 1), error) &&
+                        strata::core::dep_recovery_compatible(*routing_plan, target)) {
+                        if (recovery_base.empty()) recovery_plan = *routing_plan;
+                        result = switch_plan_to(base, error, &target);
+                        if (result == DepSwitchResult::committed) recovery_base = base;
+                    } else if (error.empty()) error = "replacement must preserve the core and swap a bounded number of experts per layer";
+                } else if (!recover_apply && !recovery_base.empty()) {
+                    result = switch_plan_to(recovery_base, error, &recovery_plan);
+                    if (result == DepSwitchResult::committed) recovery_base.clear();
+                } else error = "DEP recovery transaction is out of sequence";
+                if (result == DepSwitchResult::committed) {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    std::printf("RECOVERY %s %s %.3f\n", recover_apply ? "applied" : "restored", routing_plan->hash.c_str(), ms);
+                } else if (result == DepSwitchResult::poisoned || (!recover_apply && !recovery_base.empty())) {
+                    std::printf("ERR DEP recovery cannot restore expert state; reload required\n");
+                    std::fflush(stdout);
+                    return 1;
+                } else std::printf("ERR DEP recovery: %s\n", error.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (line.rfind("SWITCH_PLAN ", 0) == 0) {
+                std::string switch_error;
+                const auto result = recovery_base.empty()
+                    ? switch_plan_to(line.substr(12), switch_error)
+                    : strata::core::DepSwitchResult::refused;
+                if (!recovery_base.empty()) switch_error = "a DEP recovery transaction is active";
+                if (result == strata::core::DepSwitchResult::committed)
+                    std::printf("PLAN %s %s\n", serving_plan_name.c_str(), routing_plan->hash.c_str());
+                else if (result == strata::core::DepSwitchResult::poisoned) {
+                    std::printf("ERR DEP switch rollback failed; reload required\n");
+                    std::fflush(stdout);
+                    return 1;
+                } else std::printf("ERR DEP switch: %s\n", switch_error.c_str());
+                std::fflush(stdout);
+                continue;
+            }
             // the watchdog watches a request from here until this iteration ends, whichever way it ends
             struct BusyScope {
                 BusyScope() {
@@ -16772,7 +17433,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            stop_req.store(false);   // a STOP that arrived between requests is stale
+            if (!select_probe) stop_req.store(false);   // a probe belongs to the already admitted request
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
@@ -16786,6 +17447,7 @@ int main(int argc, char** argv) {
             // (A verifier commit that fails before the command still answers ERR and exits, as for a request.)
             if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
                 const bool save = line[0] == 'S';
+                const auto* session_draft = use_mtp ? &mtp.kv_state() : nullptr;
                 const std::string path = line.substr(save ? 5 : 8);
                 const auto t0 = Clock::now();
                 auto ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
@@ -16865,7 +17527,7 @@ int main(int argc, char** argv) {
                             sl.state_bytes = state;
                             sl.tokens = live.size();
                             sl.images = live_imgs.size();
-                            sl.kv_layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) + 1;
+                            sl.kv_layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) + (session_draft ? 1 : 0);
                         }
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session save)
@@ -16904,7 +17566,7 @@ int main(int argc, char** argv) {
                         std::vector<strata::core::SessionKvSource> sources;
                         // the live running state comes off the device in one synchronous copy
                         blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
-                        if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
+                        if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, session_draft,
                                                                          err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
@@ -16951,7 +17613,7 @@ int main(int argc, char** argv) {
                             return false;
                         };
                         if (!strata::core::conversation_session_read_limits(
-                                limits, ss, g, mtp.kv_state(), (uint64_t) o.max_context,
+                                limits, ss, g, session_draft, (uint64_t) o.max_context,
                                 (uint64_t) std::max(o.prompt_cache, 1), err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
@@ -16968,7 +17630,7 @@ int main(int argc, char** argv) {
                     const double read_ms = ms();
                     // the whole image against this engine, still without any device write
                     blocking("validate", bytes);
-                    if (!strata::core::conversation_snapshot_validate(image, ss, g, mtp.kv_state(), err)) {
+                    if (!strata::core::conversation_snapshot_validate(image, ss, g, session_draft, err)) {
                         refuse(err);
                         continue;
                     }
@@ -16981,7 +17643,7 @@ int main(int argc, char** argv) {
                     live_ok = false;
                     // host -> device in synchronous copies of the whole state: one bounded allowance
                     blocking("transfer", bytes);
-                    if (strata::core::conversation_snapshot_restore(image, ss, g, mtp.kv_state(), err) !=
+                    if (strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err) !=
                         strata::core::ConversationRestore::restored) {
                         // validated above: a failure here is a transfer failure, after device writes began - never
                         // decode from a partial state; the server starts the engine again
@@ -17050,6 +17712,14 @@ int main(int argc, char** argv) {
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
             // when that reaches --prompt-cache-root.  Absent = checkpointed as before.
             int req_ckpt = 1;
+            std::string req_dep_id;
+            std::string req_recovery_trace;
+            int req_recovery_first = -1, req_recovery_end = -1;
+            bool req_recovery_retry = false;
+            bool req_select = false;
+            req_select_admission = 0;
+            std::string req_plan;
+            bool req_plan_present = false, req_plan_duplicate = false;
             // prefill=1 (with max_new 0): split serving.  Read the prompt as a request would, up to the place where the first
             // verify window starts (the session holds n - 1 tokens, exactly what a next turn that continues it needs), and
             // stop: no token is made.  A SAVE after it is the hand-over to another engine (docs/SPLIT_SERVE.md).
@@ -17091,6 +17761,18 @@ int main(int argc, char** argv) {
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "dep_id" && dep_route_trace) req_dep_id = tok.substr(eq + 1);
+                    else if (key == "recovery_trace" && o.dep_recover) req_recovery_trace = tok.substr(eq + 1);
+                    else if (key == "recovery_first" && o.dep_recover) req_recovery_first = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "recovery_end" && o.dep_recover) req_recovery_end = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "recovery_retry" && o.dep_recover) req_recovery_retry = tok.substr(eq + 1) == "1";
+                    else if (key == "dep_select" && o.dep_select) req_select = tok.substr(eq + 1) == "1";
+                    else if (key == "sel") req_select_admission = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
+                    else if (key == "plan") {
+                        req_plan_duplicate = req_plan_present;
+                        req_plan_present = true;
+                        req_plan = tok.substr(eq + 1);
+                    }
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "hold") {
@@ -17165,6 +17847,41 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            const bool recovery_replay = !req_recovery_trace.empty();
+            if (req_select_admission && req_select_admission != select_admission) {   // a stale echo: not this request
+                std::printf("ERR stale online DEP admission id\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if ((select_probe && (geni || n <= 0 || n > selected_request->window)) ||  // any prompt up to the window asked for
+                (req_select && (geni || req_plan_present || req_prefill_only))) {
+                std::printf("ERR invalid online DEP request\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (select_probe) {   // the probe's own length and hash go back in the receipt, not the wanted window
+                selected_request->window = (int) n;
+                selected_request->probe_hash = fnv1a(ids.data(), ids.size() * sizeof(ids[0]));
+            }
+            const bool recovery_private = req_recovery_retry || recovery_replay;
+            if ((req_recovery_retry != !recovery_base.empty() && !recovery_replay) ||
+                (recovery_private &&
+                 (geni || req_ckpt || req_prefill_only || req_pin || (recovery_replay && req_hold_n >= 0) || req_bias_present ||
+                  req_plan_present || (req_recovery_retry && recovery_replay))) ||
+                (recovery_replay && (max_new != 1 || req_recovery_first < 0 || req_recovery_end <= req_recovery_first ||
+                                    req_recovery_end > n - 1 || req_penalty_last_n != 0 || req_temperature != 0.0f))) {
+                std::printf("ERR DEP recovery needs a cold greedy text replay or retry in the right transaction\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (dep_route_trace &&
+                (geni || req_ckpt || req_prefill_only || req_pin != 0 || req_hold_n >= 0 || req_temperature != 0.0f ||
+                 req_penalty_last_n != 0 || req_bias_present || req_pcie_frac != 0.0 || req_dep_id.empty() ||
+                 (max_new != 1 && max_new != 65))) {
+                std::printf("ERR DEP needs a cold greedy text request with dep_id, ckpt=0 and max_new 1 or 65\n");
+                std::fflush(stdout);
+                continue;
+            }
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -17192,6 +17909,12 @@ int main(int argc, char** argv) {
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
+                continue;
+            }
+            if (req_plan_present && (req_plan_duplicate || req_prefill_only ||
+                !strata::core::dep_plan_name(req_plan) || switch_plans.find(req_plan) == switch_plans.end())) {
+                std::printf("ERR strata_frozen_plan: expected one registered DEP plan ID\n");
+                std::fflush(stdout);
                 continue;
             }
             req_imgs.clear();
@@ -17289,7 +18012,7 @@ int main(int argc, char** argv) {
                 mrope_identity = !geni;
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
-            if (n + max_new + 8 > o.max_context) {
+            if (max_new > o.max_context - n - 8) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
                             (long long) max_new, (long long) o.max_context);
                 continue;
@@ -17297,6 +18020,24 @@ int main(int argc, char** argv) {
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
+            double request_plan_ms = 0.0;
+            if (req_plan_present) {
+                const auto plan_start = Clock::now();
+                std::string switch_error;
+                const auto result = switch_plan_to(req_plan, switch_error);
+                request_plan_ms = std::chrono::duration<double, std::milli>(Clock::now() - plan_start).count();
+                if (result != strata::core::DepSwitchResult::committed) {
+                    const bool poisoned = result == strata::core::DepSwitchResult::poisoned;
+                    std::printf("ERR DEP switch: %s\n", poisoned ? "rollback failed or device unready; reload required"
+                                                                  : switch_error.c_str());
+                    std::fflush(stdout);
+                    if (poisoned) return 1;
+                    continue;
+                }
+            }
+            const int64_t tier_ram0 = src.tier_ram_blobs(), tier_file0 = src.tier_file_blobs();
+            const int64_t denied_file0 = src.denied_file_blobs();
+            const uint64_t routed_file_bytes0 = src.file_read_bytes();
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
             std::array<uint64_t, 3> compact_before{}, full_before{};
@@ -17333,6 +18074,17 @@ int main(int argc, char** argv) {
             if (!ver.wait_commit(err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
+            }
+            if (recovery_replay || select_probe) {
+                // A cold private pass overwrites the base plan's state even when no replacement commits.
+                // Drop live, checkpointed and parked prefixes before touching the arena.
+                strata::core::conversation_park_join();
+                invalidate_plan_reuse(select_probe ? "dep_probe" : "recovery");
+                if (!sp.idle(err) || !mtp.idle(err) || !mtp.reset_plan_kv(err)) {
+                    std::printf("ERR DEP %s could not reset the draft state: %s\n",
+                                select_probe ? "probe" : "recovery", err.c_str());
+                    return 1;
+                }
             }
             // STRATA_MTP_ROOM_MIN: this request points the prompt path's ring at the drafter's experts, if it reads
             // enough new tokens and the room applies here.  The open is below, once `read_from` is known: the
@@ -17438,7 +18190,8 @@ int main(int argc, char** argv) {
             }
             int64_t resume = 0;
             bool from_live = false;
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+            if (o.prompt_cache > 0 && want_cvec == cvec_cached &&
+                (!routing_plan || reuse_plan_hash == routing_plan->hash)) {
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
@@ -18026,6 +18779,49 @@ int main(int argc, char** argv) {
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+            if (req_select) {
+                const bool first = !std::exchange(select_seen, true);
+                if (strata::core::dep_select_trigger(read_from, n, o.dep_select_reuse_below)) {
+                    const int win = (int) std::min<int64_t>(n, o.dep_select_window);
+                    const auto hash = fnv1a(ids.data() + n - win, size_t(win) * sizeof(ids[0]));
+                    select_pending = SelectReceipt{first ? "first" : "low_reuse", read_from, n, win, hash};
+                    select_pending->admission = ++select_admission;
+                    std::printf("DEP_SELECT_NEEDED %d %llu\n", win, (unsigned long long) select_pending->admission);
+                    std::fflush(stdout);
+                    continue;
+                }
+                select_receipt({"none", read_from, n}, "kept");
+            }
+            const auto select_start = select_probe ? Clock::now() : Clock::time_point{};
+            std::unique_ptr<strata::core::DepSelectVotes> select_votes;
+            std::optional<SelectMask> select_mask;
+            if (select_probe) {
+                if (read_from != 0 || resume != 0) {
+                    std::printf("ERR online DEP probe must be cold\n");
+                    return 1;
+                }
+                select_votes = std::make_unique<strata::core::DepSelectVotes>((int)n);
+                select_mask.emplace(routing_device.get(), *routing_plan);
+                if (!select_mask->apply()) {
+                    std::printf("ERR cannot upload online DEP core mask\n");
+                    return 1;
+                }
+                strata::core::dep_select_votes = select_votes.get();
+            }
+            strata::core::DepReplayRoutes recovery_routes;
+            if (recovery_private && (resume != 0 || read_from != 0 ||
+                (recovery_replay && !recovery_routes.open(req_recovery_trace.c_str(), req_recovery_first, req_recovery_end)))) {
+                std::printf("ERR DEP recovery requires a cold private leg and a fresh replay trace\n");
+                std::fflush(stdout);
+                return 1;
+            }
+            if (dep_route_trace &&
+                (resume != 0 || read_from != 0 ||
+                 !dep_route_trace->begin(req_dep_id, n, max_new - 1, err, o.dep_trace_prompt_limit))) {
+                std::printf("ERR DEP cold request validation: %s\n", err.empty() ? "prefix reuse detected" : err.c_str());
+                std::fflush(stdout);
+                return 1;
+            }
             // STRATA_MTP_ROOM_MIN: opened here, once the reused prefix is known - the threshold counts the tokens this
             // request reads (an agent turn on a long conversation reads a few hundred and gains nothing from the room).
             // Before `lend()` below, so a relayout re-carves with the room (its slots are the drafter's own bytes).
@@ -18075,7 +18871,7 @@ int main(int argc, char** argv) {
                                      "whole prompt through the batched path, none of it through the verify windows\n");
             }
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
-                if (no_short || b - a > req_short_read) return false;
+                if (recovery_replay || no_short || b - a > req_short_read) return false;
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a; i < b; ++i)
                         if (sp.embd_rows[i] != nullptr) return false;
@@ -19262,7 +20058,8 @@ int main(int argc, char** argv) {
             // either.  STRATA_PENALTY_PROMPT=1 brings the old window back (the last penalty_last_n tokens of prompt + reply).
             // The history is rebuilt from the request's prompt ids every time, so a conversation restored from the cache or a
             // saved slot seeds it exactly as a cold read does.
-            static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+            static const bool penalty_counts_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+            const bool pen_prompt = req_recovery_retry || penalty_counts_prompt;
             ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
             bool cancelled = false;
@@ -19272,7 +20069,7 @@ int main(int argc, char** argv) {
             // chat renders the same history - but not always the same header or the thinking of this reply - so that
             // checkpoint is the one it reuses.
             int64_t turn_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0)
+            if (!recovery_private && o.prompt_cache > 0 && o.turn_token >= 0)
                 for (int64_t i = n - 1; i > resume; --i)
                     if (ids[(size_t) i] == o.turn_token) { turn_at = i; break; }
             // #458 (opt-in): a short turn of --tail-role-token's role right before the new assistant turn (the
@@ -19292,7 +20089,7 @@ int main(int argc, char** argv) {
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
+            if (!select_probe && o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
                         if (i >= o.prompt_cache_root) root_at = i;
@@ -19303,7 +20100,7 @@ int main(int argc, char** argv) {
                 return e != nullptr && std::atoi(e) != 0;
             }();
             // Only add a snapshot; the existing token and image checks still decide reuse.
-            const int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
+            const int64_t message_at = !select_probe && message_checkpoint && !multi_gpu && o.prompt_cache > 0
                 ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token) : -1;
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
@@ -19377,7 +20174,14 @@ int main(int argc, char** argv) {
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
-                const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                struct RecoveryTraceScope {
+                    explicit RecoveryTraceScope(strata::core::DepReplayRoutes* tap) { strata::core::dep_replay_routes = tap; }
+                    ~RecoveryTraceScope() { strata::core::dep_replay_routes = nullptr; }
+                };
+                const bool sp_ok = [&] {
+                    RecoveryTraceScope tap(recovery_replay ? &recovery_routes : nullptr);
+                    return read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                }();
                 if (sp_ok) pp_exact = true;
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
@@ -20747,7 +21551,7 @@ int main(int argc, char** argv) {
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
-                    eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                    eos = !dep_route_trace && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 std::fflush(stdout);
                 ++rounds;
@@ -21188,8 +21992,91 @@ int main(int argc, char** argv) {
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            if (o.frozen_resident && !check_dep_residency(true)) {
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                return 1;
+            }
+            if (dep_route_trace && !dep_route_trace->finish(err)) {
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                return 1;
+            }
+            if (recovery_replay && !cancelled) {
+                if (!recovery_routes.finish()) {
+                    std::printf("ERR DEP recovery replay has incomplete router coverage\n");
+                    std::fflush(stdout);
+                    return 1;
+                }
+                std::fprintf(stderr, "DEP_RECOVERY_REPLAY first=%d end=%d\n", req_recovery_first, req_recovery_end);
+            }
+            const int64_t tier_file = src.tier_file_blobs() - tier_file0;
+            const int64_t denied_file = src.denied_file_blobs() - denied_file0;
+            const uint64_t tier_file_bytes = src.file_read_bytes() - routed_file_bytes0;
+            if ((o.frozen_resident || o.frozen_resident_ram) && (tier_file || denied_file || tier_file_bytes)) {
+                std::printf("ERR frozen expert file access: served=%lld denied=%lld bytes=%llu\n", (long long) tier_file,
+                            (long long) denied_file, (unsigned long long) tier_file_bytes);
+                std::fflush(stdout);
+                return 1;
+            }
+            if (select_probe) {
+                if (!select_mask->restore() || !mtp.reset_plan_kv(err)) {
+                    std::printf("ERR cannot reset online DEP probe state\n");
+                    std::fflush(stdout);
+                    return 1;
+                }
+                invalidate_plan_reuse("dep_probe");
+                const auto rank_start = Clock::now();
+                const double probe_ms = std::max(0., std::chrono::duration<double, std::milli>(rank_start - select_start).count()
+                                                     - select_votes->score_ms);
+                strata::core::DepPlan target;
+                const bool stopped = cancelled || stop_req.load();
+                const bool ranked = !stopped && produced_n == 1 && select_votes->rank(*routing_plan, *dep_teacher, target);
+                const double score_ms = select_votes->score_ms +
+                    std::chrono::duration<double, std::milli>(Clock::now() - rank_start).count();
+                const char* status = stopped ? "probe_cancelled" : "probe_failed";
+                double switch_ms = 0;
+                int changes = 0;
+                bool same = false;
+                if (ranked && !stop_req.load()) {
+                    same = routing_plan->hash == target.hash;
+                    status = same ? "same_hash" : "selected";
+                    if (!same) {
+                        changes = strata::core::dep_select_changes(*routing_plan, target);
+                        const auto switch_start = Clock::now();
+                        const auto result = switch_plan_to("online", err, &target, true);
+                        switch_ms = std::chrono::duration<double, std::milli>(Clock::now() - switch_start).count();
+                        if (result == strata::core::DepSwitchResult::poisoned) {
+                            std::printf("ERR online DEP switch poisoned the engine; reload required\n");
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                        if (result == strata::core::DepSwitchResult::refused) {
+                            std::fprintf(stderr, "DEP selection switch refused: %s\n", err.c_str());
+                            status = stop_req.load() ? "probe_cancelled" : "switch_refused";
+                            changes = 0;
+                        }
+                    }
+                } else if (stop_req.load()) status = "probe_cancelled";
+                {   // the effective plan, in the parser's format: the server reads it back as the DEP recovery base
+                    const std::string path = "/tmp/strata-dep-select-" +
+                        std::to_string((long long) getpid()) + ".json";   // one path per engine: a selection overwrites it
+                    std::ofstream(path) << routing_plan->json();
+                    std::printf("DEP_SELECT_PLAN %s\n", path.c_str());
+                    std::fflush(stdout);
+                }
+                select_receipt(*selected_request, status, probe_ms, score_ms, switch_ms, changes, same);
+            }
+            if (o.expert_tier_stats) {
+                const int64_t hits = o.frozen_resident ? produced_n * g.n_layers * K : req_hits;
+                const int64_t lookups = o.frozen_resident ? hits : req_look;
+                std::printf("TIER gpu_hits=%lld gpu_lookups=%lld ram_blobs=%lld file_blobs=%lld file_bytes=%llu denied_file_blobs=%lld\n",
+                            (long long) hits, (long long) lookups, (long long) (src.tier_ram_blobs() - tier_ram0),
+                            (long long) tier_file, (unsigned long long) tier_file_bytes, (long long) denied_file);
+                std::printf("DEP_ACTIVE %s %.3f\n", routing_plan ? routing_plan->hash.c_str() : "none", request_plan_ms);
+            }
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                        "experts_streamed=%lld\n",
+                        "experts_streamed=%lld",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
@@ -21197,6 +22084,9 @@ int main(int argc, char** argv) {
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
+            if (routing_plan || o.expert_tier_stats) std::printf(" prefix_invalidation=%s", prefix_invalidation);
+            std::printf("\n");
+            if (!recovery_private && !select_probe) prefix_invalidation = "none";
             std::fflush(stdout);
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&

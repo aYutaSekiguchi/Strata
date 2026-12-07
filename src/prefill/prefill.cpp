@@ -5,6 +5,11 @@
 #include "strata/prefill/timer_marks.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/core/run_manifest.hpp"
+#include "strata/core/dep_route_trace.hpp"
+#include "strata/core/dep_replay_routes.hpp"
+#include "strata/core/dep_select.hpp"
+#include "strata/core/dep_plan.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/staged_group_rule.hpp"
@@ -3980,6 +3985,63 @@ struct KvaTap {
 };
 }  // namespace
 
+static bool dep_replay_rows(int layer, int64_t pos, int count, const float* logits,
+                            cudaStream_t stream, std::string& err) {
+    auto& replay = *core::dep_replay_routes;
+    const auto [offset, rows] = replay.range(pos, count);
+    if (!rows) return true;
+    constexpr int experts = core::DepPlan::experts;
+    std::vector<float> host(size_t(rows) * experts);
+    const auto enqueued = cudaMemcpyAsync(host.data(), logits + size_t(offset) * experts,
+                                          host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    const auto synced = cudaStreamSynchronize(stream);
+    if (enqueued != cudaSuccess || synced != cudaSuccess ||
+        !replay.write(layer, pos + offset, rows, host.data())) {
+        err = "prefill: failed to capture DEP recovery router scores";
+        return false;
+    }
+    return true;
+}
+
+static bool dep_select_rows(int layer, int64_t pos, int count, const float* logits,
+                            cudaStream_t stream, std::string& err) {
+    constexpr int experts = core::DepPlan::experts;
+    std::vector<float> host(size_t(count) * experts);
+    if (cudaMemcpyAsync(host.data(), logits, host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "prefill: could not read online DEP router scores";
+        return false;
+    }
+    core::dep_select_votes->record(layer, pos, count, host.data());
+    return true;
+}
+
+struct DepPrefillRows {
+    using Trace = core::DepRouteTrace;
+    std::vector<float> scores, weights;
+    std::vector<int32_t> selected;
+
+    bool read(int count, const float* logits, const int32_t* ids, const float* gates,
+              cudaStream_t stream, std::string& err) {
+        scores.resize((size_t) count * Trace::experts);
+        weights.resize((size_t) count * Trace::k);
+        selected.resize(weights.size());
+        const bool copied =
+            cudaMemcpyAsync(scores.data(), logits, scores.size() * 4, cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+            cudaMemcpyAsync(selected.data(), ids, selected.size() * 4, cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+            cudaMemcpyAsync(weights.data(), gates, weights.size() * 4, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+        const auto synced = cudaStreamSynchronize(stream);
+        if (!copied || synced != cudaSuccess) { err = "prefill: could not read DEP route rows"; return false; }
+        return true;
+    }
+
+    bool write(Trace& trace, int layer, int64_t pos, int count, std::string& err,
+               const float* weighted_norms = nullptr) const {
+        return trace.rows(layer, pos, count, scores.data(), selected.data(), weights.data(), nullptr, 0,
+                          err, weighted_norms);
+    }
+};
+
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     // force_chunk is for this run only: taken before any early return can leave it to the next one
@@ -4387,7 +4449,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
-        const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+        const bool stream_all = !core::dep_strict_residency && !core::dep_ram_residency &&
+                                m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
@@ -5322,7 +5385,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+                    if (const auto* mask = core::dep_layer_mask(l))
+                        strata::kernels::dep_router_top10(m.logits, (int) T, mask, m.ids, m.w, m.cs);
+                    else
+                        route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+                    if (core::dep_replay_routes && !dep_replay_rows((int) l, p0, (int) T, m.logits, m.cs, err))
+                        return false;
+                    if (core::dep_select_votes && !dep_select_rows((int) l, p0, (int) T, m.logits, m.cs, err))
+                        return false;
+                    std::optional<DepPrefillRows> dep_rows;
+                    if (core::dep_route_trace) {
+                        dep_rows.emplace();
+                        if (!dep_rows->read((int) T, m.logits, m.ids, m.w, m.cs, err)) return false;
+                    }
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
                     // STRATA_DBG_ROUTE_OVERRIDE=<file> replaces the routing of the layers listed in that file with the file's ids + weights.
@@ -5703,6 +5778,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         for (int64_t i = 0; i < T * K; ++i) {
                             const int32_t e = ids_h[(size_t) i];
                             if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
+                            if (core::dep_strict_residency &&
+                                (!m.host_res || m.host_res[l * m.g->n_expert + e] < 0)) {
+                                err = "prefill: DEP allowed-expert cache miss at layer " + std::to_string(l) +
+                                      ", expert " + std::to_string(e);
+                                return false;
+                            }
                             ++m.cnt[(size_t) e];
                         }
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
@@ -7097,6 +7178,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
                                     use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);   // (fz_staged_l: the fused kernels applied s_down already)
+                    if (dep_rows) {
+                        const bool half = dm16_used && rows_cpu == 0;
+                        const float* scales = !half && use_mmq && !fused_l && !fz_staged_l &&
+                            lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr;
+                        // The router logits have reached the host. Reuse that
+                        // device scratch for just T*K norms, after the combine.
+                        dep_routed_norms(m.Dm, m.slot_dev, m.w, scales, T, half, m.logits, m.cs);
+                        std::vector<float> norm((size_t) T * K);
+                        const bool copied = cudaMemcpyAsync(norm.data(), m.logits, norm.size() * 4,
+                                                            cudaMemcpyDeviceToHost, m.cs) == cudaSuccess;
+                        const auto synced = cudaStreamSynchronize(m.cs);
+                        if (!copied || synced != cudaSuccess) { err = "prefill: could not read DEP norms"; return false; }
+                        if (!dep_rows->write(*core::dep_route_trace, (int) l, p0, (int) T, err, norm.data())) return false;
+                    }
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {
                         cudaStreamSynchronize(m.cs);
@@ -8820,7 +8915,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                         pt.mark(kPfRouter, cs);
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
+                        if (const auto* mask = core::dep_layer_mask(l))
+                            strata::kernels::dep_router_top10(m.logits, (int) T, mask, lb.ids + t0 * K, lb.w + t0 * K, cs);
+                        else
+                            route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
+                        if (core::dep_replay_routes && !dep_replay_rows((int) l, p0, (int) T, m.logits, cs, err))
+                            return false;
+                        if (core::dep_select_votes && !dep_select_rows((int) l, p0, (int) T, m.logits, cs, err))
+                            return false;
+                        if (auto* trace = core::dep_route_trace) {
+                            // The layer-major walk reduces groups into one
+                            // accumulator. These rows have no unified Dm.
+                            DepPrefillRows dep_rows;
+                            if (!dep_rows.read((int) T, m.logits, lb.ids + t0 * K, lb.w + t0 * K, cs, err) ||
+                                !dep_rows.write(*trace, (int) l, p0, (int) T, err)) return false;
+                        }
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);
@@ -8990,7 +9099,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #endif
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
-    if (hand_in_ == nullptr && impl_ &&
+    if (!core::dep_strict_residency && !core::dep_ram_residency && hand_in_ == nullptr && impl_ &&
         strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026())) {
         const bool by_default = !lm_env_explicit();
         for (Prefill* p = this; p != nullptr; p = p->next_) p->lm_by_default_ = by_default;

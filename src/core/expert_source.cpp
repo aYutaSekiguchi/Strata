@@ -1149,6 +1149,7 @@ void FileExpertSource::io_window_tick() {
 // the queue's fill against the window budget (a busy drive takes only the surer guesses); the window's speculative bytes
 // stay within the budget; each job carries the layer clock by which it must have started (else the worker drops it).
 void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const float* conf, int64_t n, int ahead) {
+    if (frozen_ram_) return;
     if (!io_sched_ || !io_pf_ || !direct_.empty() || !io_ahead_ || !gate_open()) { warm(layer, experts, n); return; }
     if (n <= 0 || layer < 0 || layer >= n_layers_) return;
     const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
@@ -1629,6 +1630,8 @@ void FileExpertSource::close() {
     complement_pin_limit_ = 0;
     complement_lock_off_ = 0;
     complement_ready_ = false;
+    frozen_ram_ = false;
+    tier_ram_ = 0; tier_file_ = 0; denied_file_ = 0;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
     if (!maps_.empty()) {
@@ -2163,6 +2166,7 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
 }
 
 void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n) {
+    if (frozen_ram_) return;
     if (!staged() || n <= 0 || layer < 0 || layer >= n_layers_) return;
     if (io_fill_ && io_pf_ && direct_.empty()) {   // hand the layer's uncached blobs to the workers and go on: the kernels
         for (int64_t i = 0; i < n; ++i) {          // that reach one before it lands wait on its pages, the rest compute
@@ -2261,6 +2265,7 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
 // 149-cold STRATA_COLD_OVERLAP=1: the claimed blobs are read on background threads (the decode thread computes the
 // ready experts meanwhile); the same reads as fill_many, on as many threads, each blob published as it lands.
 int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, int64_t n, uint8_t* pending) {
+    if (frozen_ram_) return ExpertSource::prefetch_begin(layer, experts, n, pending);
     for (int64_t i = 0; i < n; ++i) pending[i] = 0;
     if (!staged() || n <= 0 || layer < 0 || layer >= n_layers_) return 0;
     if (io_fill_ && io_pf_ && direct_.empty()) {   // the page-fill mode: nothing is staged here, the kernels wait on pages
@@ -2371,6 +2376,7 @@ void FileExpertSource::prefetch_end() {
 }
 
 void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) {
+    if (frozen_ram_) return;
     if (direct_.empty() || pairs == nullptr || n <= 0) return;   // unbuffered only: the mapped fill stays as it was
     std::vector<Fill> todo;
     {
@@ -2387,6 +2393,7 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
 }
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
+    if (frozen_ram_) return false;
     if (base_ == nullptr || unmapped_ || !direct_.empty() || !strata::platform::read_ahead_enabled()) return false;
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
@@ -3062,6 +3069,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
 }
 
 void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
+    if (frozen_ram_) return;
     if ((role_ptr_.empty() && !io_pf_) || n <= 0 || layer < 0 || layer >= n_layers_) return;
     uint32_t stamp;
     {
@@ -3393,7 +3401,7 @@ void RouterLookahead::run() {
 void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
     (void) ids;
     (void) k;
-    if (!staged()) return;
+    if (frozen_ram_ || !staged()) return;
     bool new_window = false;
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
@@ -3409,6 +3417,7 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
 }
 
 bool FileExpertSource::transient(int64_t layer, int64_t expert) const {
+    if (frozen_ram_) return false;
     // the io-prefetch staging of the experts.bin tier is the decode's: the prompt path keeps reading the mapping
     // (its own read-ahead hints), so this answers as it did without io prefetch
     if ((role_ptr_.empty() && direct_.empty()) || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
@@ -3460,11 +3469,18 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
         if (held == nullptr && !override_.empty()) held = override_[index];
         if (held != nullptr) {
             std::memcpy(dst, held, (size_t) bytes);
+            tier_ram_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
     }
+    if (frozen_ram_) {
+        if (denied_file_.fetch_add(1, std::memory_order_relaxed) == 0)
+            std::fprintf(stderr, "DEP blocked expert file fallback (layer %lld, expert %lld)\n", (long long) layer, (long long) expert);
+        return false;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     if (!copy_from_files(layer, expert, dst)) return false;
+    tier_file_.fetch_add(1, std::memory_order_relaxed);
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
@@ -3476,7 +3492,8 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 // copy_blob made one ~2 MB request each - and NTFS serves the unbuffered reads of a mapped file one at a time, so the
 // request size is what sets the rate (see read_direct).  The blobs the RAM copy holds are copied as before.
 bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) {
-    if ((direct_.empty() && pdirect_.empty()) || n <= 1) return ExpertSource::copy_blobs(layers, experts, dst, n);
+    if (frozen_ram_ || (direct_.empty() && pdirect_.empty()) || n <= 1)
+        return ExpertSource::copy_blobs(layers, experts, dst, n);
     thread_local std::vector<Fill> fills;
     fills.clear();
     uint64_t bytes = 0;
@@ -3500,6 +3517,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    tier_file_.fetch_add((int64_t) fills.size(), std::memory_order_relaxed);
     return true;
 }
 
@@ -4286,6 +4304,48 @@ const uint8_t* FileExpertSource::resident_blob(size_t index) const {
     return detail::cache_complement_blob_or_fallback(index, complement_offsets_, complement_host_, nullptr);
 }
 
+bool FileExpertSource::open_frozen_ram(std::vector<uint64_t> offsets, uint64_t bytes, uint64_t budget,
+                                      uint64_t headroom, std::string& error) {
+    if (base_ == nullptr || complement_ready_ || offsets.size() != (size_t) blobs_ || bytes > SIZE_MAX) {
+        error = "invalid DEP RAM arena geometry";
+        return false;
+    }
+    uint64_t physical = 0, commit = UINT64_MAX;
+    if (bytes && (!available_memory_bytes(physical, &commit) ||
+        bytes > detail::clamp_resident_budget(budget ? budget : UINT64_MAX, physical, commit, headroom))) {
+        error = "DEP allowed experts need " + std::to_string(bytes) + " RAM bytes and exceed the allowed RAM budget";
+        return false;
+    }
+    std::unique_ptr<uint8_t, decltype(&std::free)> arena(bytes ? static_cast<uint8_t*>(std::malloc((size_t) bytes)) : nullptr,
+                                                       &std::free);
+    if (bytes && !arena) { error = "cannot allocate pageable DEP RAM arena"; return false; }
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        const uint64_t offset = offsets[i];
+        if (offset == kNoComplement) continue;
+        const int layer = (int) (i / (size_t) n_expert_), expert = (int) (i % (size_t) n_expert_);
+        if (offset >= bytes || blob_bytes(layer) > bytes - offset || !copy_frozen_file(layer, expert, arena.get() + offset)) {
+            error = "cannot load DEP RAM expert at layer " + std::to_string(layer) + ", id " + std::to_string(expert);
+            return false;
+        }
+    }
+    complement_arena_ = arena.release();
+    complement_host_ = static_cast<uint8_t*>(complement_arena_);
+    complement_bytes_ = bytes;
+    complement_offsets_ = std::move(offsets);
+    complement_ready_ = frozen_ram_ = true;
+    return true;
+}
+
+bool FileExpertSource::copy_frozen_file(int layer, int expert, uint8_t* dst) const {
+    return base_ != nullptr && copy_from_files(layer, expert, dst);
+}
+
+bool FileExpertSource::write_frozen_ram(uint64_t offset, int layer, int expert) {
+    if (!frozen_ram_ || !complement_arena_ || offset >= complement_bytes_ ||
+        blob_bytes(layer) > complement_bytes_ - offset) return false;
+    return copy_frozen_file(layer, expert, static_cast<uint8_t*>(complement_arena_) + offset);
+}
+
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -4441,6 +4501,7 @@ int64_t FileExpertSource::commit_exchanges() {
 }
 
 bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) {
+    if (frozen_ram_) return false;
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
@@ -4463,6 +4524,7 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
 }
 
 bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_t out) {
+    if (frozen_ram_) return false;
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
@@ -4516,6 +4578,7 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
 // ---- 149-prefetch: staged promotions.  The read of `in` runs on this source's own thread (one at a time: the drive's
 // queue stays the decode's first); the install is the decode thread's (ram_install, at a window boundary).
 bool FileExpertSource::ram_stage(int64_t layer, int64_t in, int64_t out) {
+    if (frozen_ram_) return false;
     if (!complement_ready_ || complement_host_ == nullptr || layer < 0 || layer >= n_layers_ || in < 0 || out < 0 ||
         in >= n_expert_ || out >= n_expert_ || in == out)
         return false;
@@ -4580,6 +4643,7 @@ void FileExpertSource::ram_worker() {
 }
 
 int64_t FileExpertSource::ram_install(const int32_t* host_res, int64_t n_expert) {
+    if (frozen_ram_) return 0;
     std::vector<std::unique_ptr<RamJob>> done;
     {
         std::lock_guard<std::mutex> lk(ram_mu_);
@@ -4675,19 +4739,24 @@ const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) co
 }
 
 const uint8_t* FileExpertSource::blob_stable(int64_t layer, int64_t expert) {
+    if (frozen_ram_) return blob(layer, expert);
     if (io_pf_ && role_ptr_.empty() && direct_.empty()) {
         if (complement_ready_ && layer >= 0 && expert >= 0 && layer < n_layers_ && expert < n_expert_) {
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr)) return blob(layer, expert);
         }
         const uint8_t* b = mapped_blob(layer, expert);
-        if (b != nullptr) file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+        if (b != nullptr) {
+            file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+            tier_file_.fetch_add(1, std::memory_order_relaxed);
+        }
         return b;
     }
     return blob(layer, expert);
 }
 
 int FileExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
+    if (frozen_ram_) return 0;
     // the GGUF mapped in place only (three tensors per expert); the RAM copy, an exchange override, the unbuffered
     // reads, a closed mapping and the I/O prefetch (STRATA_IO_PREFETCH: it preads the ranges the page cache lacks, which a copy out
     // of the mapping would fault in one page at a time) keep going through blob(), which knows them
@@ -4700,6 +4769,7 @@ int FileExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
     const int ns = spans(layer, expert, sp);
     for (int i = 0; i < ns; ++i) out[i] = {sp[i].p, sp[i].n, sp[i].at};
     if (ns > 0) {
+        tier_file_.fetch_add(1, std::memory_order_relaxed);
         file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
         ++reads_;
     }
@@ -4715,6 +4785,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         result = resident_blob(index);
         if (result != nullptr) {
             ram_reads_.fetch_add(1, std::memory_order_relaxed);
+            tier_ram_.fetch_add(1, std::memory_order_relaxed);
             from_files = false;
         } else if (!override_.empty() && override_[index] != nullptr) {
             result = override_[index];
@@ -4722,6 +4793,11 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         }
     }
     if (from_files) {
+        if (frozen_ram_) {
+            if (denied_file_.fetch_add(1, std::memory_order_relaxed) == 0)
+                std::fprintf(stderr, "DEP blocked expert file fallback (layer %lld, expert %lld)\n", (long long) layer, (long long) expert);
+            return nullptr;
+        }
         if (io_pf_ && role_ptr_.empty() && direct_.empty()) {
             result = io_blob(layer, expert);              // staged when it had to be read, the mapping when cached
         } else if (staged()) {
@@ -4740,7 +4816,10 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
 #endif
             }
         }
-        if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        if (result != nullptr) {
+            tier_file_.fetch_add(1, std::memory_order_relaxed);
+            if (complement_ready_) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
     return result;

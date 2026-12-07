@@ -3,13 +3,15 @@
     python -m unittest serve.test_request_accounting -v
 """
 import json
+import threading
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, EngineDied, Service, add_carry, carry_leg, request_stats, request_timings, serve
+from serve.server import (ByteTokenizer, EngineDied, Service, add_carry, carry_leg, openai_chunks,
+                          openai_collect, request_stats, request_timings, serve)
 from serve.test_server import ThinkingEngine
 
 
@@ -40,9 +42,11 @@ class ClockedThinkingEngine(ThinkingEngine):
                     cancel.set()
         finally:
             # The continuation reuses the original prompt plus the generated thinking.
-            reused = self.REUSED if first else len(self.prompts[0]) + self.done[0]["generated"]
+            reused = self.REUSED if first else len(self.prompts[0]) + self.done[0]["generated"] - 1
             self.last = dict(prompt_tokens=len(ids), generated=generated, reused=reused,
                              prompt_read=len(ids) - reused, finish="stop" if stopped else "cancel",
+                             prefix_reuse=dict(reused_tokens=reused, newly_prefilled_tokens=len(ids) - reused,
+                                               invalidated=False, invalidation_reason=None),
                              prompt_ms=40.0 if first else 7.0, decode_ms=200.0 if first else 80.0,
                              drafts_offered=18 if first else 11, drafts_accepted=8 if first else 7,
                              hits=9 if first else 7, lookups=10 if first else 8,
@@ -178,6 +182,37 @@ class RequestAccounting(unittest.TestCase):
         self.assertEqual(row["engine_generated"], 20)
         self.assertEqual((row["prompt_ms"], row["decode_ms"]), (40.0, 200.0))
         self.assertEqual((metrics["totals"]["drafts_offered"], metrics["totals"]["drafts_accepted"]), (18, 8))
+
+
+class PrefixReuseReceipt(unittest.TestCase):
+    """Drive the API chunk and JSON paths around a fake engine, without an HTTP listener."""
+
+    def test_wrap_up_keeps_the_original_prompt_receipt(self):
+        for cached in (0, 5):
+            with self.subTest(cached=cached):
+                tok = ByteTokenizer()
+                engine = ClockedThinkingEngine(tok)
+                engine.REUSED = cached
+                svc = Service(engine, tok, ChatTemplate(Path(__file__).with_name("chat_template.jinja")))
+                messages = [{"role": "user", "content": "2+2?"}]
+                req = dict(max_tokens=400, reasoning_budget_tokens=20)
+                cancel = threading.Event()
+                ids, thinking, cap = svc.prepare(messages, None, {}, req["max_tokens"], req=req, cancel=cancel)
+                chunks = list(openai_chunks(svc, req, ids, thinking, None, cap, cancel))
+                self.assertEqual(engine.attempts, 2)
+                first, continuation = engine.done
+                self.assertEqual(continuation["reused"], len(ids) + first["generated"] - 1)
+                self.assertGreater(continuation["reused"], len(ids))
+                response = openai_collect(chunks)
+                self.assertEqual(response["choices"][0]["message"]["content"], engine.ANSWER)
+                for result in (chunks[-1], response):
+                    self.assertEqual(result["strata_prefix_reuse"], first["prefix_reuse"])
+                    self.assertEqual(result["usage"]["prompt_tokens"], len(ids))
+                    self.assertEqual(result["usage"]["prompt_tokens_details"]["cached_tokens"], cached)
+                    self.assertEqual((result["timings"]["cache_n"], result["timings"]["prompt_n"]),
+                                     (cached, len(ids) - cached))
+                    self.assertEqual((result["timings"]["prompt_ms"], result["timings"]["predicted_ms"]),
+                                     (47.0, 280.0))
 
 
 class SlotLegAccounting(unittest.TestCase):

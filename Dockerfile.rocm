@@ -1,0 +1,77 @@
+# Strata + Runtime Expert Pruning (Dynamic Expert Pool), built FROM SOURCE for AMD ROCm (wave32 HIP).
+#
+# Unlike the upstream root Dockerfile (NVIDIA CUDA only) and docker/Dockerfile (prebuilt upstream
+# engine packages), this Dockerfile compiles this fork's C++/HIP engine (including strata_dep_plan)
+# and bundles serve/ + bench/dep/assets/ so `--dynamic-pool 50%` and `37.5%` work out of the box.
+#
+# Examples:
+#   # Build for one GPU architecture (faster; pick the arch matching your AMD wave32 GPU):
+#   #   gfx1030 = RX 6800/6900, Radeon Pro V620 (RDNA2)
+#   #   gfx1100 = RX 7900 XT/XTX (RDNA3)
+#   #   gfx1101 = RX 7700/7800 XT (RDNA3)
+#   #   gfx1151 = Ryzen AI Max / Strix Halo (RDNA3.5)
+#   #   gfx1200/gfx1201 = RX 9060/9070, Radeon AI PRO R9700 (RDNA4)
+#   podman build -f Dockerfile.rocm -t strata-dep:rocm \
+#     --build-arg HIP_ARCHITECTURES=gfx1030 .
+#
+#   # Run with a prepared strata.json (set "exe": "/usr/local/bin/strata" inside strata.json):
+#   podman run --rm -it --device /dev/kfd --device /dev/dri --group-add keep-groups \
+#     --shm-size 4g --stop-timeout 120 -p 127.0.0.1:8080:8080 \
+#     -v /path/to/models:/models:ro -v /path/to/packs:/packs:ro \
+#     -v /path/to/strata.json:/config/strata.json:ro \
+#     strata-dep:rocm \
+#     --engine strata --config /config/strata.json --dynamic-pool 50% \
+#     --offline --host 0.0.0.0 --port 8080
+
+ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:7.0.2-complete
+
+FROM ${ROCM_IMAGE}
+
+ARG HIP_ARCHITECTURES=gfx1100
+ARG BUILD_JOBS=8
+ARG STRATA_PORTABLE=ON
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    ROCM_PATH=/opt/rocm \
+    PATH=/venv/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        git \
+        libatomic1 \
+        libgomp1 \
+        libnuma1 \
+        python3 \
+        python3-pip \
+        python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/strata
+
+COPY requirements.txt requirements-build.txt ./
+RUN python3 -m venv /venv \
+    && /venv/bin/pip install --no-cache-dir -r requirements.txt -r requirements-build.txt
+
+COPY . .
+
+RUN /venv/bin/cmake -S . -B build-hip -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DSTRATA_ENABLE_HIP=ON \
+        -DSTRATA_ENABLE_CUDA=OFF \
+        -DCMAKE_HIP_PLATFORM=amd \
+        -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCHITECTURES}" \
+        -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+        -DCMAKE_PREFIX_PATH=/opt/rocm \
+        -DSTRATA_PORTABLE="${STRATA_PORTABLE}" \
+        -DSTRATA_BUILD_TESTS=OFF \
+    && /venv/bin/cmake --build build-hip --target strata strata-device -j "${BUILD_JOBS}" \
+    && ln -sf /opt/strata/build-hip/strata /usr/local/bin/strata \
+    && ln -sf /opt/strata/build-hip/strata-device /usr/local/bin/strata-device
+
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+
+ENTRYPOINT ["/venv/bin/python3", "-u", "-m", "serve.server"]
+CMD ["--help"]

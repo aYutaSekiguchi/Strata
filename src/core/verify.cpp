@@ -10,6 +10,11 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/dep_route_trace.hpp"
+#include "strata/core/dep_select.hpp"
+#include "strata/core/dep_plan.hpp"
+#include "strata/kernels/router_top10.hpp"
+#include <type_traits>
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -729,6 +734,9 @@ Verifier::~Verifier() {
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    for (auto& variant : dep_select_exec_)
+        for (auto& row : variant)
+            for (auto e : row) if (e) cudaGraphExecDestroy(e);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
@@ -1101,6 +1109,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        if (dep_route_trace) {
+            const uint64_t rows = T * g.n_layers;
+            dep_logits_ = b.take<float>(rows * g.n_expert);
+            dep_ids_ = b.take<int32_t>(rows * K);
+            dep_weights_ = b.take<float>(rows * K);
+            dep_parts_ = b.take<float>(rows * K * N);
+        }
+        if (dep_select_available) dep_select_logits_ = b.take<float>(T * g.n_layers * g.n_expert);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
@@ -1277,7 +1293,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
         const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
-        if (v_ar == nullptr || std::atoi(v_ar) != 0) {
+        if (dep_strict_residency) {
+            // The startup check and fixed cache require every allowed expert.
+            // The device plan rejects a selected ID whose slot is missing.
+            all_resident_ = true;
+            strata::dispatch::note("init: DEP strict residency, device-only expert planning");
+        } else if (v_ar == nullptr || std::atoi(v_ar) != 0) {
             bool all_ok = true;
             for (int64_t l = lb_; l < le_ && all_ok; ++l) {
                 for (int64_t e = 0; e < g.n_expert; ++e) {
@@ -2220,7 +2241,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                if (const auto* mask = dep_layer_mask(l))
+                    dep_router_top10(logits_ + tb * NE, n, mask, ids_ + tb * K, w_ + tb * K, cs);
+                else
+                    native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(STRATA_HIP_GFX906)
         } else if (dec_batch) {
@@ -2462,6 +2486,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+        }
+        if (dep_select_votes &&
+            cudaMemcpyAsync(dep_select_logits_ + ((size_t) l * T + tb) * NE, logits_ + tb * NE,
+                            (size_t) n * NE * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "verify: could not capture online DEP router scores";
+            return false;
+        }
+        if (dep_parts_) {
+            if (remote_opt_ || hits_in_combine) {
+                err = "DEP trace cannot read per-expert rows from the fused or remote combine";
+                return false;
+            }
+            const size_t r = (size_t) l * T + tb;
+            auto save = [&](void* dst, const void* src, size_t bytes) {
+                return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, cs) == cudaSuccess;
+            };
+            if (!save(dep_logits_ + r * NE, logits_ + tb * NE, (size_t) n * NE * 4) ||
+                !save(dep_ids_ + r * K, ids_ + tb * K, (size_t) n * K * 4) ||
+                !save(dep_weights_ + r * K, w_ + tb * K, (size_t) n * K * 4) ||
+                !save(dep_parts_ + r * K * N, parts_out, (size_t) n * K * N * 4)) {
+                err = "verify: could not capture DEP route rows";
+                return false;
+            }
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
@@ -2746,7 +2793,7 @@ std::string Verifier::profile_report() {
 // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.
 void Verifier::refresh_ar() {
-    if (!all_resident_ || h_res_ == nullptr || g_ == nullptr) return;
+    if (dep_strict_residency || !all_resident_ || h_res_ == nullptr || g_ == nullptr) return;
     const int64_t ne = g_->n_expert;
     const int32_t* r = h_res_ + lb_ * ne;
     const int64_t n = (le_ < 0 ? g_->n_layers : le_) * ne - lb_ * ne;
@@ -2763,7 +2810,8 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
+    cudaGraphExec_t& exec_t = dep_select_votes ? dep_select_exec_[ar_off_][sel_long_][T]
+                                               : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
     if (exec_t != nullptr) return true;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
@@ -3316,7 +3364,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
-    bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
+    const auto window_exec = dep_select_votes ? dep_select_exec_[ar_off_][sel_long_][T]
+                                              : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+    bool& graph_launched = dep_select_votes ? dep_select_launched_[ar_off_][sel_long_][T]
+                                            : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
@@ -3375,7 +3426,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
+        launch_o.emplace(window_exec, cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
         if (probe_this) {
@@ -3387,7 +3438,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
 #else
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
+        const cudaError_t le = cudaGraphLaunch(window_exec, cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
@@ -3565,7 +3616,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
-            err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
+            err = dep_strict_residency ? "verify: DEP allowed-expert cache miss"
+                                   : "verify: the all-resident plan met an expert that is not in VRAM";
             return false;
         }
         commit_pending_ = false;
@@ -3592,7 +3644,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
-        err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
+        err = dep_strict_residency ? "verify: DEP allowed-expert cache miss"
+                                   : "verify: the all-resident plan met an expert that is not in VRAM";
         return false;
     }
     commit_pending_ = false;
@@ -3885,6 +3938,33 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
 
+bool Verifier::dep_trace_commit(int n_keep, std::string& err) {
+    auto* trace = dep_route_trace;
+    if (!trace || !trace->check_window(last_pos0_, last_t_, n_keep, err)) return false;
+    const int64_t N = g_->n_embd, K = ss_->k, E = g_->n_expert;
+    const int64_t layers = g_->n_layers;
+    const size_t rows = (size_t) last_t_ * layers;
+    std::vector<float> logits(rows * E), gates(rows * K), parts(rows * K * N);
+    std::vector<int32_t> ids(rows * K);
+    auto copy = [&](auto& dst, const auto* src) {
+        using Value = typename std::decay_t<decltype(dst)>::value_type;
+        return cudaMemcpyAsync(dst.data(), src, dst.size() * sizeof(Value), cudaMemcpyDeviceToHost, cs_) == cudaSuccess;
+    };
+    const bool copied = copy(logits, dep_logits_) && copy(ids, dep_ids_) &&
+                        copy(gates, dep_weights_) && copy(parts, dep_parts_);
+    const auto synced = cudaStreamSynchronize(cs_);
+    if (!copied || synced != cudaSuccess) {
+        err = "verify: could not read DEP route rows";
+        return false;
+    }
+    for (int l = 0; l < layers; ++l) {
+        const size_t r = (size_t) l * last_t_;
+        if (!trace->rows(l, last_pos0_, n_keep, logits.data() + r * E, ids.data() + r * K,
+                         gates.data() + r * K, parts.data() + r * K * N, (int) N, err)) return false;
+    }
+    return true;
+}
+
 bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
@@ -3941,6 +4021,18 @@ bool Verifier::commit(int n_keep, std::string& err) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if (dep_parts_ && !dep_trace_commit(n_keep, err)) return false;
+    if (dep_select_votes) {
+        const size_t stride = (size_t) last_t_ * g_->n_expert;
+        std::vector<float> logits(stride * g_->n_layers);
+        if (cudaMemcpyAsync(logits.data(), dep_select_logits_, logits.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "verify: could not read online DEP router scores";
+            return false;
+        }
+        for (int l = 0; l < g_->n_layers; ++l)
+            dep_select_votes->record(l, last_pos0_, n_keep, logits.data() + l * stride);
+    }
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
 }
